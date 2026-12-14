@@ -1,0 +1,32 @@
+{
+  "name": "agy-ssh-relay",
+  "version": "0.1.0",
+  "description": "Pre-download Antigravity 2.0 Hub Linux server binaries locally with resume/caching, push over SSH to air-gapped hosts, and optionally manage remote proxy or reverse SSH tunnels.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/13219930072/agy-ssh-relay.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "install-plugin": "node scripts/install.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

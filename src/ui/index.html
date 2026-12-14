@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY SSH Relay</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title">AGY SSH Relay</div>
+        <div class="brand-sub">离线后端预部署 &amp; 代理中继控制台</div>
+      </div>
+      <div class="topbar-controls">
+        <label class="ctrl-chip">
+          <span>目标版本</span>
+          <input id="verInput" type="text" placeholder="自动检测" />
+        </label>
+        <label class="ctrl-chip">
+          <span>本机代理</span>
+          <input id="proxyInput" type="text" placeholder="auto / direct / http://..." />
+        </label>
+        <button id="saveGlobalBtn" class="btn btn-secondary">保存设置</button>
+        <button id="refreshAllBtn" class="btn btn-primary">全部检测</button>
+      </div>
+    </header>
+
+    <section class="summary-bar" id="summaryBar"></section>
+
+    <div id="noticeBar" class="notice-bar hidden"></div>
+
+    <section class="toolbar">
+      <input id="searchInput" class="input" type="text" placeholder="搜索 ~/.ssh/config 主机..." />
+      <div class="manual-add">
+        <input id="manualHostInput" class="input" type="text" placeholder="或输入临时主机 user@host" />
+        <button id="manualInspectBtn" class="btn btn-secondary">添加并检测</button>
+      </div>
+    </section>
+
+    <main id="hostList" class="host-list"></main>
+
+    <section class="drawer">
+      <div class="drawer-header">
+        <strong>本地缓存 &amp; 预下载</strong>
+        <div class="drawer-actions">
+          <button id="predownloadX64Btn" class="btn btn-secondary btn-sm">预下载 x64</button>
+          <button id="predownloadArm64Btn" class="btn btn-secondary btn-sm">预下载 arm64</button>
+          <button id="pruneCacheBtn" class="btn btn-secondary btn-sm">清理旧缓存</button>
+        </div>
+      </div>
+      <div id="cacheList" class="cache-list"></div>
+      <details class="logs-box">
+        <summary>最近操作日志</summary>
+        <div id="logList" class="log-list"></div>
+      </details>
+    </section>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>
