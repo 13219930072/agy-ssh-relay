@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { formatError } from './errors.js';
 
 export type HostProxyMode = 'none' | 'direct_proxy' | 'ssh_reverse_tunnel';
 
@@ -48,7 +49,7 @@ export class StateStore {
       fs.mkdirSync(dataDir, { recursive: true });
     } catch (err) {
       ok = false;
-      console.error('[agy-ssh-relay] StateStore degraded to in-memory mode:', err instanceof Error ? err.message : String(err));
+      console.error('[agy-ssh-relay] StateStore degraded to in-memory mode:', formatError(err));
     }
     this.writable = ok;
     this.filePath = path.join(dataDir, 'state.json');
@@ -95,7 +96,7 @@ export class StateStore {
       } catch {
         // ignore
       }
-      console.error('[agy-ssh-relay] StateStore persist warning:', err instanceof Error ? err.message : String(err));
+      console.error('[agy-ssh-relay] StateStore persist warning:', formatError(err));
     }
   }
 

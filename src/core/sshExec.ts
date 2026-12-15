@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { compareSemver } from './agyVersion.js';
 import type { ServerArch } from './artifacts.js';
+import { formatError } from './errors.js';
 
 export interface SshExecResult {
   exitCode: number | null;
@@ -312,7 +313,7 @@ echo "TARGET_SZ=$TARGET_SZ"
     return {
       host,
       reachable: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: formatError(err),
       os: '',
       rawArch: '',
       arch: null,

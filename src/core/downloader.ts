@@ -7,6 +7,7 @@ import * as tls from 'node:tls';
 import type { IncomingMessage } from 'node:http';
 import { compareSemver } from './agyVersion.js';
 import { resolveArtifactUrl, validateLinuxElfHeader, type ReleaseChannel, type ServerArch } from './artifacts.js';
+import { formatError } from './errors.js';
 
 export interface CacheEntry {
   version: string;
@@ -34,29 +35,63 @@ export interface HttpStreamResponse {
   cleanup: () => void;
 }
 
+export type TlsTestOptions = Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>;
+
+class OneShotTunnelAgent extends https.Agent {
+  constructor(private readonly tunnelSocket: tls.TLSSocket) {
+    super({ keepAlive: false });
+  }
+
+  override createConnection(): tls.TLSSocket {
+    return this.tunnelSocket;
+  }
+}
+
 function openDirectRequest(
   targetUrl: URL,
   headers: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tlsOptions: TlsTestOptions = {}
 ): Promise<HttpStreamResponse> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('下载已取消'));
+  }
   return new Promise((resolve, reject) => {
-    const mod = targetUrl.protocol === 'https:' ? https : http;
-    const req = mod.request(
-      targetUrl,
-      {
-        method: 'GET',
-        headers: { 'User-Agent': 'agy-ssh-relay/0.1.0', ...headers },
-        signal,
-      },
-      (res) => {
-        resolve({
-          statusCode: res.statusCode ?? 0,
-          headers: res.headers,
-          stream: res,
-          cleanup: () => req.destroy(),
-        });
-      }
-    );
+    const req =
+      targetUrl.protocol === 'https:'
+        ? https.request(
+            targetUrl,
+            {
+              method: 'GET',
+              headers: { 'User-Agent': 'agy-ssh-relay/0.1.0', ...headers },
+              signal,
+              ...tlsOptions,
+            },
+            (res) => {
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                headers: res.headers,
+                stream: res,
+                cleanup: () => req.destroy(),
+              });
+            }
+          )
+        : http.request(
+            targetUrl,
+            {
+              method: 'GET',
+              headers: { 'User-Agent': 'agy-ssh-relay/0.1.0', ...headers },
+              signal,
+            },
+            (res) => {
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                headers: res.headers,
+                stream: res,
+                cleanup: () => req.destroy(),
+              });
+            }
+          );
     req.setTimeout(30_000, () => {
       req.destroy(new Error('HTTP request timeout (30s)'));
     });
@@ -69,8 +104,13 @@ function openProxiedRequest(
   targetUrl: URL,
   proxyUrl: URL,
   headers: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tlsOptions: TlsTestOptions = {}
 ): Promise<HttpStreamResponse> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('下载已取消'));
+  }
+
   if (targetUrl.protocol === 'http:') {
     return new Promise((resolve, reject) => {
       const req = http.request(
@@ -112,6 +152,12 @@ function openProxiedRequest(
       connectHeaders['Proxy-Authorization'] = `Basic ${creds}`;
     }
 
+    let settled = false;
+    let rawSocket: import('node:net').Socket | null = null;
+    let tlsSocket: tls.TLSSocket | null = null;
+    let req: http.ClientRequest | null = null;
+    let agent: OneShotTunnelAgent | null = null;
+
     const proxyMod = proxyUrl.protocol === 'https:' ? https : http;
     const connectReq = proxyMod.request({
       host: proxyUrl.hostname,
@@ -122,57 +168,148 @@ function openProxiedRequest(
       signal,
     });
 
-    connectReq.setTimeout(20_000, () => {
-      connectReq.destroy(new Error(`Proxy CONNECT timeout to ${proxyUrl.host}`));
-    });
+    const onAbort = () => {
+      settleReject(new Error('下载已取消'));
+    };
 
-    connectReq.once('error', reject);
-    connectReq.once('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode}`));
+    const cleanupAll = () => {
+      clearTimeout(headerTimer);
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        req?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        tlsSocket?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        rawSocket?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        connectReq.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        agent?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanupAll();
+      reject(err instanceof Error && err.message.trim() ? err : new Error(formatError(err)));
+    };
+
+    const settleResolve = (value: HttpStreamResponse) => {
+      if (settled) {
+        value.cleanup();
         return;
       }
+      settled = true;
+      clearTimeout(headerTimer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
 
-      const tlsSocket = tls.connect({
+    const headerTimer = setTimeout(() => {
+      settleReject(new Error(`HTTPS CONNECT/handshake timeout (25s) via ${proxyUrl.host}`));
+    }, 25_000);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    connectReq.setTimeout(20_000, () => {
+      settleReject(new Error(`Proxy CONNECT timeout to ${proxyUrl.host}`));
+    });
+
+    connectReq.once('error', (err) => settleReject(err));
+    connectReq.once('connect', (res, socket, head) => {
+      rawSocket = socket;
+      if (settled || signal?.aborted) {
+        socket.destroy();
+        return;
+      }
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        settleReject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode}`));
+        return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
+
+      const establishedTls = tls.connect({
         socket,
         servername: targetUrl.hostname,
+        ...tlsOptions,
       });
+      tlsSocket = establishedTls;
 
-      const req = https.request(
+      socket.once('error', (err) => settleReject(err));
+      establishedTls.once('error', (err) => settleReject(err));
+
+      const tunnelAgent = new OneShotTunnelAgent(establishedTls);
+      agent = tunnelAgent;
+
+      const targetReq = https.request(
         {
           host: targetUrl.hostname,
           port: targetPort,
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: 'GET',
-          headers: { 'User-Agent': 'agy-ssh-relay/0.1.0', ...headers },
-          createConnection: () => tlsSocket,
-          agent: false,
+          headers: {
+            'User-Agent': 'agy-ssh-relay/0.1.0',
+            Connection: 'close',
+            ...headers,
+          },
+          agent: tunnelAgent,
           signal,
         },
         (targetRes) => {
-          resolve({
+          settleResolve({
             statusCode: targetRes.statusCode ?? 0,
             headers: targetRes.headers,
             stream: targetRes,
             cleanup: () => {
-              req.destroy();
-              tlsSocket.destroy();
-              socket.destroy();
+              try {
+                targetReq.destroy();
+              } catch {
+                // ignore
+              }
+              try {
+                establishedTls.destroy();
+              } catch {
+                // ignore
+              }
+              try {
+                socket.destroy();
+              } catch {
+                // ignore
+              }
+              try {
+                tunnelAgent.destroy();
+              } catch {
+                // ignore
+              }
             },
           });
         }
       );
+      req = targetReq;
 
-      req.setTimeout(30_000, () => {
-        req.destroy(new Error('HTTPS request over proxy timeout'));
+      targetReq.setTimeout(30_000, () => {
+        targetReq.destroy(new Error('HTTPS request over proxy timeout (30s)'));
       });
-      req.once('error', (err) => {
-        tlsSocket.destroy();
-        socket.destroy();
-        reject(err);
-      });
-      req.end();
+      targetReq.once('error', (err) => settleReject(err));
+      targetReq.end();
     });
 
     connectReq.end();
@@ -186,6 +323,7 @@ export async function httpGetStream(
     headers?: Record<string, string>;
     signal?: AbortSignal;
     maxRedirects?: number;
+    tlsOptions?: TlsTestOptions;
   } = {}
 ): Promise<HttpStreamResponse> {
   let currentUrl = new URL(rawUrl);
@@ -199,8 +337,8 @@ export async function httpGetStream(
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const res = proxy
-      ? await openProxiedRequest(currentUrl, proxy, opts.headers ?? {}, opts.signal)
-      : await openDirectRequest(currentUrl, opts.headers ?? {}, opts.signal);
+      ? await openProxiedRequest(currentUrl, proxy, opts.headers ?? {}, opts.signal, opts.tlsOptions)
+      : await openDirectRequest(currentUrl, opts.headers ?? {}, opts.signal, opts.tlsOptions);
 
     if (
       res.statusCode >= 300 &&
@@ -221,22 +359,81 @@ export async function httpGetStream(
 export async function fetchTextWithProxy(
   rawUrl: string,
   proxyUrl?: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tlsOptions?: TlsTestOptions
 ): Promise<string> {
-  const res = await httpGetStream(rawUrl, { proxyUrl, signal });
-  try {
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      res.stream.resume();
-      throw new Error(`HTTP ${res.statusCode} fetching ${rawUrl}`);
+  const maxAttempts = 3;
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new Error('下载已取消');
     }
-    const chunks: Buffer[] = [];
-    for await (const chunk of res.stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    try {
+      const res = await httpGetStream(rawUrl, { proxyUrl, signal, tlsOptions });
+      try {
+        if (res.statusCode >= 400 && res.statusCode < 500) {
+          res.stream.resume();
+          const clientErr = new Error(`HTTP ${res.statusCode} fetching ${rawUrl}`) as Error & { noRetry?: boolean };
+          clientErr.noRetry = true;
+          throw clientErr;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.stream.resume();
+          throw new Error(`HTTP ${res.statusCode} fetching ${rawUrl}`);
+        }
+        return await new Promise<string>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            res.cleanup();
+            reject(new Error(`读取响应超时 (25s): ${rawUrl}`));
+          }, 25_000);
+
+          const finishReject = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err instanceof Error && err.message.trim() ? err : new Error(formatError(err)));
+          };
+
+          res.stream.on('data', (chunk: Buffer | string) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.stream.once('error', finishReject);
+          res.stream.once('aborted', () => finishReject(new Error(`连接中断: ${rawUrl}`)));
+          res.stream.once('end', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(Buffer.concat(chunks).toString('utf8'));
+          });
+        });
+      } finally {
+        res.cleanup();
+      }
+    } catch (err) {
+      lastErr = err;
+      const msg = formatError(err);
+      if (
+        signal?.aborted ||
+        msg.includes('仅支持 HTTP/HTTPS 代理') ||
+        (err as { noRetry?: boolean } | null)?.noRetry === true
+      ) {
+        throw err instanceof Error && err.message.trim() ? err : new Error(msg);
+      }
+      if (attempt < maxAttempts) {
+        const delayMs = 800 * Math.pow(2, attempt - 1);
+        await new Promise((r) => setTimeout(r, delayMs));
+      } else {
+        throw err instanceof Error && err.message.trim() ? err : new Error(msg);
+      }
     }
-    return Buffer.concat(chunks).toString('utf8');
-  } finally {
-    res.cleanup();
   }
+
+  throw new Error(formatError(lastErr));
 }
 
 function sha256File(filePath: string): Promise<string> {
@@ -366,6 +563,15 @@ async function downloadServerBinaryUnlocked(opts: {
     channel: opts.channel,
     customUrl: opts.customUrl,
     fetchText: (u) => fetchTextWithProxy(u, opts.proxyUrl, opts.signal),
+  });
+
+  opts.onProgress?.({
+    stage: 'downloading',
+    bytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBps: 0,
+    message: `已解析下载地址，正在连接下载 ${opts.version} (${opts.arch})...`,
   });
 
   const maxAttempts = 5;
@@ -508,10 +714,21 @@ async function downloadServerBinaryUnlocked(opts: {
         throw err;
       }
       if (attempt < maxAttempts) {
+        const currentBytes = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+        opts.onProgress?.({
+          stage: 'downloading',
+          bytes: currentBytes,
+          totalBytes: 0,
+          percent: 0,
+          speedBps: 0,
+          message: `下载中断（${formatError(err)}），正在第 ${attempt + 1}/${maxAttempts} 次重试...`,
+        });
         const delayMs = 500 * Math.pow(2, attempt - 1);
         await new Promise((r) => setTimeout(r, delayMs));
       } else {
-        throw lastErr;
+        throw lastErr instanceof Error && lastErr.message.trim()
+          ? lastErr
+          : new Error(formatError(lastErr));
       }
     }
   }

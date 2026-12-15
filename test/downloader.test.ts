@@ -1,11 +1,73 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as https from 'node:https';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { downloadServerBinary, listCache, pruneCache } from '../src/core/downloader.js';
+import {
+  downloadServerBinary,
+  fetchTextWithProxy,
+  httpGetStream,
+  listCache,
+  pruneCache,
+} from '../src/core/downloader.js';
+import { formatError } from '../src/core/errors.js';
+
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+
+function derSeq(...items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function derSet(...items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+
+function createEphemeralSelfSignedCert(): { key: string; cert: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+
+  // ecdsa-with-SHA256: 1.2.840.10045.4.3.2
+  const sigAlg = derSeq(Buffer.from([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+  // CN=localhost
+  const name = derSeq(
+    derSet(
+      derSeq(
+        Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]),
+        derTag(0x0c, Buffer.from('localhost', 'utf8'))
+      )
+    )
+  );
+  const validity = derSeq(
+    derTag(0x17, Buffer.from('250101000000Z', 'ascii')),
+    derTag(0x17, Buffer.from('350101000000Z', 'ascii'))
+  );
+  const version = derTag(0xa0, derTag(0x02, Buffer.from([0x02])));
+  const serial = derTag(0x02, Buffer.from([0x01]));
+  const tbs = derSeq(version, serial, sigAlg, name, validity, name, spki);
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSeq(tbs, sigAlg, derTag(0x03, Buffer.concat([Buffer.from([0x00]), sig])));
+  const b64 = certDer.toString('base64').match(/.{1,64}/g)!.join('\n');
+  return {
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+  };
+}
 
 function makeFakeBinary(size: number): Buffer {
   const buf = crypto.randomBytes(size);
@@ -210,5 +272,108 @@ describe('downloader resume and cache pruning', () => {
     } finally {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('routes HTTPS requests through HTTP CONNECT proxy without direct DNS resolution', async () => {
+    const { key, cert } = createEphemeralSelfSignedCert();
+    const payload = makeFakeBinary(32 * 1024);
+    const manifests = JSON.stringify([{ version: '2.41.1', execution_id: 'exec-123' }]);
+
+    const tlsServer = https.createServer({ key, cert }, (req, res) => {
+      if (req.url === '/releases') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(manifests) });
+        res.end(manifests);
+        return;
+      }
+      if (req.url === '/bin') {
+        res.writeHead(200, { 'Content-Length': payload.length });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((resolve) => tlsServer.listen(0, '127.0.0.1', resolve));
+    const tlsPort = (tlsServer.address() as { port: number }).port;
+
+    const connectTargets: string[] = [];
+    const proxySockets = new Set<{ destroy: () => void }>();
+    const proxyServer = http.createServer((_req, res) => {
+      res.writeHead(405);
+      res.end();
+    });
+    proxyServer.on('connect', (req, clientSocket, head) => {
+      connectTargets.push(req.url || '');
+      proxySockets.add(clientSocket);
+      const upstream = net.connect(tlsPort, '127.0.0.1', () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      proxySockets.add(upstream);
+      upstream.on('error', () => clientSocket.destroy());
+      upstream.on('close', () => {
+        proxySockets.delete(upstream);
+        clientSocket.destroy();
+      });
+      clientSocket.on('error', () => upstream.destroy());
+      clientSocket.on('close', () => {
+        proxySockets.delete(clientSocket);
+        upstream.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+      const text = await fetchTextWithProxy(
+        'https://proxy-only-unresolvable.invalid/releases',
+        proxyUrl,
+        undefined,
+        { rejectUnauthorized: false }
+      );
+      expect(JSON.parse(text)).toEqual([{ version: '2.41.1', execution_id: 'exec-123' }]);
+
+      const streamRes = await httpGetStream('https://proxy-only-unresolvable.invalid/bin', {
+        proxyUrl,
+        tlsOptions: { rejectUnauthorized: false },
+      });
+      try {
+        expect(streamRes.statusCode).toBe(200);
+        const chunks: Buffer[] = [];
+        for await (const c of streamRes.stream) {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        }
+        expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+      } finally {
+        streamRes.cleanup();
+      }
+
+      expect(connectTargets).toEqual([
+        'proxy-only-unresolvable.invalid:443',
+        'proxy-only-unresolvable.invalid:443',
+      ]);
+    } finally {
+      for (const s of proxySockets) s.destroy();
+      proxyServer.closeAllConnections();
+      tlsServer.closeAllConnections();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+    }
+  });
+
+  it('formats AggregateError and empty Error messages into non-empty text', () => {
+    const agg = new AggregateError(
+      [new Error('connect ETIMEDOUT 1.2.3.4:443'), new Error('connect ENETUNREACH ::1')],
+      ''
+    );
+    const formatted = formatError(agg);
+    expect(formatted).toContain('ETIMEDOUT');
+    expect(formatted).toContain('ENETUNREACH');
+
+    expect(formatError(new Error(''))).toBe('Error');
+    expect(formatError(null)).toBe('未知错误');
   });
 });

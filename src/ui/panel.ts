@@ -80,12 +80,14 @@ interface PanelState {
   };
   hosts: HostItem[];
   cache: CacheItem[];
+  jobs?: JobSnapshot[];
 }
 
 const app = new App({ name: 'AGY SSH Relay', version: '0.1.0' }, {});
 let panelState: PanelState | null = null;
 const inspections = new Map<string, Inspection | 'loading'>();
 const activeJobs = new Map<string, JobSnapshot>(); // keyed by host or '__download__'
+const pollingJobs = new Set<string>();
 const openProxyPanels = new Set<string>();
 const hostDrafts = new Map<string, Partial<HostSettings>>();
 const startingHosts = new Set<string>();
@@ -195,10 +197,18 @@ function render() {
 
   const cacheEl = document.getElementById('cacheList')!;
   const dlJob = activeJobs.get('__download__');
+  const dlBusy = dlJob && !['done', 'error', 'cancelled'].includes(dlJob.stage);
+  const dlErrClass = dlJob?.stage === 'error' ? ' progress-error' : '';
+  const dlMsg = dlJob ? (dlJob.stage === 'error' ? dlJob.message || dlJob.error || '任务失败' : dlJob.message) : '';
   const dlBanner = dlJob
-    ? `<div class="progress-wrap">
+    ? `<div class="progress-wrap${dlErrClass}">
         <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${dlJob.percent}%"></div></div>
-        <div class="progress-text"><span>${esc(dlJob.message)}</span><span>${dlJob.percent}% (${fmtBytes(dlJob.speedBps)}/s)</span></div>
+        <div class="progress-text">
+          <span>${esc(dlMsg)}</span>
+          <span>${dlJob.percent}% (${fmtBytes(dlJob.speedBps)}/s)
+            ${dlBusy ? `<button class="btn btn-danger btn-sm" data-cancel-job="${esc(dlJob.id)}">取消</button>` : ''}
+          </span>
+        </div>
       </div>`
     : '';
   cacheEl.innerHTML =
@@ -220,7 +230,7 @@ function render() {
     .reverse()
     .map(
       (l) =>
-        `<div>[${esc(l.time.slice(11, 19))}] [${esc(l.level)}] ${l.host ? `(${esc(l.host)}) ` : ''}${esc(l.message)}</div>`
+        `<div>[${esc(l.time.slice(11, 19))}] [${esc(l.level)}] ${l.host ? `(${esc(l.host)}) ` : ''}${esc(l.message || '(无详细信息)')}</div>`
     )
     .join('');
 
@@ -294,10 +304,10 @@ function renderHostCard(h: HostItem): string {
 
     ${
       job
-        ? `<div class="progress-wrap">
+        ? `<div class="progress-wrap${job.stage === 'error' ? ' progress-error' : ''}">
           <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${job.percent}%"></div></div>
           <div class="progress-text">
-            <span>${esc(job.message)}</span>
+            <span>${esc(job.stage === 'error' ? job.message || job.error || '任务失败' : job.message)}</span>
             <span>${job.percent}% · ${fmtBytes(job.bytes)}/${fmtBytes(job.totalBytes)} · ${fmtBytes(job.speedBps)}/s
               ${busy ? `<button class="btn btn-danger btn-sm" data-cancel-job="${esc(job.id)}">取消</button>` : ''}
             </span>
@@ -408,11 +418,24 @@ async function runInspect(host: string) {
   render();
 }
 
+function syncJobsFromPanelState() {
+  if (!panelState?.jobs) return;
+  for (const job of panelState.jobs) {
+    if (['done', 'error', 'cancelled'].includes(job.stage)) continue;
+    const key = job.kind === 'download' ? '__download__' : job.host || job.id;
+    activeJobs.set(key, job);
+    if (!pollingJobs.has(job.id)) {
+      void pollJob(key, job.id);
+    }
+  }
+}
+
 async function refreshPanel() {
   try {
     const data = await callTool('open_panel', {});
     if (data) {
       panelState = data as unknown as PanelState;
+      syncJobsFromPanelState();
       render();
     }
   } catch (e) {
@@ -421,26 +444,37 @@ async function refreshPanel() {
 }
 
 async function pollJob(key: string, jobId: string) {
-  while (true) {
-    await new Promise((r) => setTimeout(r, 600));
-    try {
-      const data = await callTool('app_get_job', { jobId });
-      const job = data?.job as JobSnapshot | undefined;
-      if (!job) break;
-      activeJobs.set(key, job);
-      render();
-      if (['done', 'error', 'cancelled'].includes(job.stage)) {
-        if (job.stage === 'error' && job.error) {
-          showNotice('error', `${key === '__download__' ? '预下载' : key} 失败: ${job.error}`);
+  if (pollingJobs.has(jobId)) return;
+  pollingJobs.add(jobId);
+  let consecutiveErrors = 0;
+  try {
+    while (true) {
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const data = await callTool('app_get_job', { jobId });
+        consecutiveErrors = 0;
+        const job = data?.job as JobSnapshot | undefined;
+        if (!job) break;
+        activeJobs.set(key, job);
+        render();
+        if (['done', 'error', 'cancelled'].includes(job.stage)) {
+          if (job.stage === 'error') {
+            showNotice('error', `${key === '__download__' ? '预下载' : key} 失败: ${job.error || job.message || '未知错误'}`);
+          }
+          if (key !== '__download__') await runInspect(key);
+          await refreshPanel();
+          break;
         }
-        if (key !== '__download__') await runInspect(key);
-        await refreshPanel();
-        break;
+      } catch (e) {
+        consecutiveErrors++;
+        if (consecutiveErrors >= 3) {
+          showNotice('error', e instanceof Error ? e.message : String(e));
+          break;
+        }
       }
-    } catch (e) {
-      showNotice('error', e instanceof Error ? e.message : String(e));
-      break;
     }
+  } finally {
+    pollingJobs.delete(jobId);
   }
 }
 
@@ -607,6 +641,7 @@ app.ontoolresult = (result) => {
   gotInitialResult = true;
   if (result.structuredContent) {
     panelState = result.structuredContent as unknown as PanelState;
+    syncJobsFromPanelState();
     render();
   }
 };

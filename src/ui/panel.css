@@ -288,6 +288,14 @@ select {
   transition: width 0.2s ease;
 }
 
+.progress-error .progress-bar-fill {
+  background: var(--color-text-danger, #cf222e);
+}
+
+.progress-error .progress-text {
+  color: var(--color-text-danger, #cf222e);
+}
+
 .progress-text {
   display: flex;
   justify-content: space-between;

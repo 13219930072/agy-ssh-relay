@@ -13,6 +13,7 @@ import {
   listCache,
   pruneCache,
 } from './core/downloader.js';
+import { formatError } from './core/errors.js';
 import { JobStore } from './core/jobStore.js';
 import { detectLocalProxy } from './core/proxyDetect.js';
 import { configureRemoteProxy } from './core/remoteProxy.js';
@@ -516,7 +517,7 @@ export async function createRelayServer(dataDir: string) {
           if (signal.aborted) {
             jobStore.updateJob(id, { stage: 'cancelled', message: '任务已取消' });
           } else {
-            const msg = err instanceof Error ? err.message : String(err);
+            const msg = formatError(err);
             stateStore.addLog('error', msg, host);
             jobStore.updateJob(id, { stage: 'error', error: msg, message: msg });
           }
