@@ -83,6 +83,34 @@ interface PanelState {
   jobs?: JobSnapshot[];
 }
 
+interface HostCardRefs {
+  alias: string;
+  root: HTMLDivElement;
+  badgesEl: HTMLSpanElement;
+  metaEl: HTMLDivElement;
+  inspectBtn: HTMLButtonElement;
+  deployBtn: HTMLButtonElement;
+  progressWrap: HTMLDivElement;
+  progressFill: HTMLDivElement;
+  progressMsg: HTMLSpanElement;
+  progressStats: HTMLSpanElement;
+  cancelBtn: HTMLButtonElement;
+  proxyDetails: HTMLDetailsElement;
+  proxySummary: HTMLElement;
+  modeSelect: HTMLSelectElement;
+  directUrlInput: HTMLInputElement;
+  localPortInput: HTMLInputElement;
+  remotePortInput: HTMLInputElement;
+  applyProxyBtn: HTMLButtonElement;
+  toggleTunnelBtn: HTMLButtonElement;
+  lastBadgesHtml: string;
+  lastMetaText: string;
+  lastDeployText: string;
+  lastDeployDisabled: boolean | null;
+  lastSummaryText: string;
+  lastTunnelKey: string;
+}
+
 const app = new App({ name: 'AGY SSH Relay', version: '0.1.0' }, {});
 let panelState: PanelState | null = null;
 const inspections = new Map<string, Inspection | 'loading'>();
@@ -90,9 +118,13 @@ const activeJobs = new Map<string, JobSnapshot>(); // keyed by host or '__downlo
 const pollingJobs = new Set<string>();
 const openProxyPanels = new Set<string>();
 const hostDrafts = new Map<string, Partial<HostSettings>>();
+const hostCards = new Map<string, HostCardRefs>();
 const startingHosts = new Set<string>();
 let refreshAllRunning = false;
 let currentNotice: { level: 'info' | 'warn' | 'error'; text: string; code?: string } | null = null;
+let lastSummaryHtml = '';
+let lastCacheHtml = '';
+let lastLogsHtml = '';
 
 function esc(val: unknown): string {
   return String(val ?? '')
@@ -107,6 +139,10 @@ function fmtBytes(b: number): string {
   if (!b) return '0 B';
   if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`;
   return `${(b / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function isJobBusy(job: JobSnapshot | undefined): boolean {
+  return Boolean(job && !['done', 'error', 'cancelled'].includes(job.stage));
 }
 
 function showNotice(level: 'info' | 'warn' | 'error', text: string, code?: string) {
@@ -161,83 +197,181 @@ async function callTool(name: string, args: Record<string, unknown>) {
   return res.structuredContent as Record<string, unknown> | undefined;
 }
 
-function render() {
-  if (!panelState) return;
-  const verInput = document.getElementById('verInput') as HTMLInputElement;
-  const proxyInput = document.getElementById('proxyInput') as HTMLInputElement;
-  if (document.activeElement !== verInput) {
-    verInput.value = panelState.state.targetVersionOverride || panelState.localAgy.version || '';
-  }
-  if (document.activeElement !== proxyInput) {
-    proxyInput.value = panelState.state.globalProxy || 'auto';
-  }
-
-  const totalCacheBytes = panelState.cache.reduce((s, c) => s + c.size, 0);
-  document.getElementById('summaryBar')!.innerHTML = `
-    <span class="summary-pill">本机 AGY: <b>${esc(panelState.localAgy.version || '未检测到')}</b> (${esc(panelState.localAgy.channel)})</span>
-    <span class="summary-pill">目标版本: <b>${esc(panelState.targetVersion || '未设定')}</b></span>
-    <span class="summary-pill">实际下载代理: <b>${esc(panelState.detectedProxy.url || '直连')}</b> (${esc(panelState.detectedProxy.source)})</span>
-    <span class="summary-pill">本地缓存: <b>${panelState.cache.length}</b> 项 / ${fmtBytes(totalCacheBytes)}</span>
+function createHostCard(alias: string): HostCardRefs {
+  const root = document.createElement('div');
+  root.className = 'host-card';
+  root.dataset.host = alias;
+  root.innerHTML = `
+    <div class="host-head">
+      <div>
+        <div class="host-title-row">
+          <span class="host-alias"></span>
+          <span class="host-badges"></span>
+        </div>
+        <div class="host-meta"></div>
+      </div>
+      <div class="host-actions">
+        <button class="btn btn-secondary btn-sm" data-role="inspect">检测</button>
+        <button class="btn btn-primary btn-sm" data-role="deploy"></button>
+      </div>
+    </div>
+    <div class="progress-wrap hidden" data-role="progressWrap">
+      <div class="progress-bar-bg"><div class="progress-bar-fill" data-role="progressFill" style="width:0%"></div></div>
+      <div class="progress-text">
+        <span data-role="progressMsg"></span>
+        <span>
+          <span data-role="progressStats"></span>
+          <button class="btn btn-danger btn-sm hidden" data-role="cancel">取消</button>
+        </span>
+      </div>
+    </div>
+    <details class="proxy-panel" data-role="proxyDetails">
+      <summary data-role="proxySummary"></summary>
+      <div class="proxy-grid">
+        <select data-role="proxyMode">
+          <option value="none">仅部署后端（不改远端代理）</option>
+          <option value="direct_proxy">直连代理 IP（写入 ~/.pam_environment）</option>
+          <option value="ssh_reverse_tunnel">独立后台 SSH 反向隧道（不改 ~/.ssh/config）</option>
+        </select>
+        <input class="inline-input" data-role="directUrl" type="text" placeholder="直连代理 http://IP:7897" />
+        <input class="inline-input" style="width:90px" data-role="localPort" type="number" title="本机代理端口" />
+        <input class="inline-input" style="width:95px" data-role="remotePort" type="number" title="远端回环端口" />
+        <button class="btn btn-secondary btn-sm" data-role="applyProxy">应用并测试</button>
+        <button class="btn btn-secondary btn-sm" data-role="toggleTunnel">启动隧道</button>
+      </div>
+    </details>
   `;
 
-  const filter = ((document.getElementById('searchInput') as HTMLInputElement).value || '').trim().toLowerCase();
-  const hosts = panelState.hosts.filter(
-    (h) =>
-      !filter ||
-      h.alias.toLowerCase().includes(filter) ||
-      (h.hostName && h.hostName.toLowerCase().includes(filter))
-  );
+  const aliasEl = root.querySelector('.host-alias') as HTMLSpanElement;
+  aliasEl.textContent = alias;
 
-  const hostListEl = document.getElementById('hostList')!;
-  if (hosts.length === 0) {
-    hostListEl.innerHTML = `<div class="host-card">未找到匹配的 SSH 主机，可在上方输入 user@host 添加。</div>`;
-  } else {
-    hostListEl.innerHTML = hosts.map((h) => renderHostCard(h)).join('');
+  const refs: HostCardRefs = {
+    alias,
+    root,
+    badgesEl: root.querySelector('.host-badges') as HTMLSpanElement,
+    metaEl: root.querySelector('.host-meta') as HTMLDivElement,
+    inspectBtn: root.querySelector('[data-role="inspect"]') as HTMLButtonElement,
+    deployBtn: root.querySelector('[data-role="deploy"]') as HTMLButtonElement,
+    progressWrap: root.querySelector('[data-role="progressWrap"]') as HTMLDivElement,
+    progressFill: root.querySelector('[data-role="progressFill"]') as HTMLDivElement,
+    progressMsg: root.querySelector('[data-role="progressMsg"]') as HTMLSpanElement,
+    progressStats: root.querySelector('[data-role="progressStats"]') as HTMLSpanElement,
+    cancelBtn: root.querySelector('[data-role="cancel"]') as HTMLButtonElement,
+    proxyDetails: root.querySelector('[data-role="proxyDetails"]') as HTMLDetailsElement,
+    proxySummary: root.querySelector('[data-role="proxySummary"]') as HTMLElement,
+    modeSelect: root.querySelector('[data-role="proxyMode"]') as HTMLSelectElement,
+    directUrlInput: root.querySelector('[data-role="directUrl"]') as HTMLInputElement,
+    localPortInput: root.querySelector('[data-role="localPort"]') as HTMLInputElement,
+    remotePortInput: root.querySelector('[data-role="remotePort"]') as HTMLInputElement,
+    applyProxyBtn: root.querySelector('[data-role="applyProxy"]') as HTMLButtonElement,
+    toggleTunnelBtn: root.querySelector('[data-role="toggleTunnel"]') as HTMLButtonElement,
+    lastBadgesHtml: '',
+    lastMetaText: '',
+    lastDeployText: '',
+    lastDeployDisabled: null,
+    lastSummaryText: '',
+    lastTunnelKey: '',
+  };
+
+  refs.proxyDetails.addEventListener('toggle', () => {
+    if (refs.proxyDetails.open) openProxyPanels.add(alias);
+    else openProxyPanels.delete(alias);
+  });
+
+  const saveDraft = () => {
+    const mode = refs.modeSelect.value as HostSettings['proxyMode'];
+    hostDrafts.set(alias, {
+      proxyMode: mode,
+      directProxyUrl: refs.directUrlInput.value,
+      localProxyPort: Number(refs.localPortInput.value) || 7897,
+      remoteTunnelPort: Number(refs.remotePortInput.value) || 17897,
+    });
+    const summaryText = `运行时代理 & 反向隧道（当前模式: ${mode}）`;
+    if (refs.lastSummaryText !== summaryText) {
+      refs.lastSummaryText = summaryText;
+      refs.proxySummary.textContent = summaryText;
+    }
+  };
+
+  for (const el of [refs.modeSelect, refs.directUrlInput, refs.localPortInput, refs.remotePortInput]) {
+    el.addEventListener('change', saveDraft);
+    el.addEventListener('input', saveDraft);
   }
 
-  const cacheEl = document.getElementById('cacheList')!;
-  const dlJob = activeJobs.get('__download__');
-  const dlBusy = dlJob && !['done', 'error', 'cancelled'].includes(dlJob.stage);
-  const dlErrClass = dlJob?.stage === 'error' ? ' progress-error' : '';
-  const dlMsg = dlJob ? (dlJob.stage === 'error' ? dlJob.message || dlJob.error || '任务失败' : dlJob.message) : '';
-  const dlBanner = dlJob
-    ? `<div class="progress-wrap${dlErrClass}">
-        <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${dlJob.percent}%"></div></div>
-        <div class="progress-text">
-          <span>${esc(dlMsg)}</span>
-          <span>${dlJob.percent}% (${fmtBytes(dlJob.speedBps)}/s)
-            ${dlBusy ? `<button class="btn btn-danger btn-sm" data-cancel-job="${esc(dlJob.id)}">取消</button>` : ''}
-          </span>
-        </div>
-      </div>`
-    : '';
-  cacheEl.innerHTML =
-    dlBanner +
-    (panelState.cache.length === 0
-      ? `<div class="host-meta">暂无本地缓存；点击右上“预下载”或直接部署主机时会自动下载缓存。</div>`
-      : panelState.cache
-          .map(
-            (c) => `<div class="cache-item">
-          <div><b>${esc(c.version)}</b> · ${esc(c.arch)} · ${fmtBytes(c.size)} · <code>${esc(c.sha256.slice(0, 12))}</code></div>
-          <button class="btn btn-secondary btn-sm" data-del-cache="${esc(c.version)}|${esc(c.arch)}">删除</button>
-        </div>`
-          )
-          .join(''));
+  refs.inspectBtn.addEventListener('click', () => void runInspect(alias));
+  refs.deployBtn.addEventListener('click', () => void startDeploy(alias));
+  refs.cancelBtn.addEventListener('click', () => {
+    const jobId = refs.cancelBtn.dataset.cancelJob;
+    if (jobId) {
+      void callTool('app_cancel_job', { jobId }).catch((e) =>
+        showNotice('error', e instanceof Error ? e.message : String(e))
+      );
+    }
+  });
+  refs.applyProxyBtn.addEventListener('click', () => void applyHostProxy(alias));
+  refs.toggleTunnelBtn.addEventListener('click', () =>
+    void toggleTunnel(alias, refs.toggleTunnelBtn.dataset.running === '1')
+  );
 
-  const logListEl = document.getElementById('logList')!;
-  logListEl.innerHTML = (panelState.state.recentLogs || [])
-    .slice()
-    .reverse()
-    .map(
-      (l) =>
-        `<div>[${esc(l.time.slice(11, 19))}] [${esc(l.level)}] ${l.host ? `(${esc(l.host)}) ` : ''}${esc(l.message || '(无详细信息)')}</div>`
-    )
-    .join('');
-
-  bindCardEvents();
+  return refs;
 }
 
-function renderHostCard(h: HostItem): string {
+function patchCardJobProgress(refs: HostCardRefs, job: JobSnapshot | undefined) {
+  if (!job) {
+    refs.progressWrap.classList.add('hidden');
+    refs.progressWrap.classList.remove('progress-error');
+    return;
+  }
+  const busy = isJobBusy(job);
+  const isErr = job.stage === 'error';
+  refs.progressWrap.classList.remove('hidden');
+  refs.progressWrap.classList.toggle('progress-error', isErr);
+  refs.progressFill.style.width = `${job.percent}%`;
+  refs.progressMsg.textContent = isErr ? job.message || job.error || '任务失败' : job.message;
+  refs.progressStats.textContent = `${job.percent}% · ${fmtBytes(job.bytes)}/${fmtBytes(job.totalBytes)} · ${fmtBytes(job.speedBps)}/s `;
+  refs.cancelBtn.classList.toggle('hidden', !busy);
+  refs.cancelBtn.dataset.cancelJob = job.id;
+}
+
+function patchDownloadJobProgress(job: JobSnapshot | undefined) {
+  const wrap = document.getElementById('downloadProgress');
+  if (!wrap) return;
+  if (!job) {
+    wrap.classList.add('hidden');
+    wrap.classList.remove('progress-error');
+    return;
+  }
+  const fill = document.getElementById('dlProgressFill') as HTMLDivElement;
+  const msgEl = document.getElementById('dlProgressMsg') as HTMLSpanElement;
+  const statsEl = document.getElementById('dlProgressStats') as HTMLSpanElement;
+  const cancelBtn = document.getElementById('dlCancelBtn') as HTMLButtonElement;
+  const busy = isJobBusy(job);
+  const isErr = job.stage === 'error';
+  wrap.classList.remove('hidden');
+  wrap.classList.toggle('progress-error', isErr);
+  fill.style.width = `${job.percent}%`;
+  msgEl.textContent = isErr ? job.message || job.error || '任务失败' : job.message;
+  statsEl.textContent = `${job.percent}% (${fmtBytes(job.speedBps)}/s) `;
+  cancelBtn.classList.toggle('hidden', !busy);
+  cancelBtn.dataset.cancelJob = job.id;
+}
+
+function updateJobProgress(key: string, job: JobSnapshot | undefined) {
+  if (key === '__download__') {
+    patchDownloadJobProgress(job);
+    return;
+  }
+  const refs = hostCards.get(key);
+  if (!refs) return;
+  patchCardJobProgress(refs, job);
+  const busy = isJobBusy(job);
+  if (refs.lastDeployDisabled !== busy) {
+    refs.lastDeployDisabled = busy;
+    refs.deployBtn.disabled = busy;
+  }
+}
+
+function patchHostCard(refs: HostCardRefs, h: HostItem) {
   const ins = inspections.get(h.alias);
   const job = activeJobs.get(h.alias);
   const targetVer = panelState?.targetVersion || '';
@@ -272,127 +406,188 @@ function renderHostCard(h: HostItem): string {
       ? `<span class="badge badge-err" title="${esc(h.tunnel.lastError || '')}">隧道异常</span>`
       : '';
   const gitBadge = h.isGitHost ? `<span class="badge badge-muted">Git 主机</span>` : '';
+  const badgesHtml = `${gitBadge}${badge}${tunnelBadge}`;
+
+  if (refs.lastBadgesHtml !== badgesHtml) {
+    refs.lastBadgesHtml = badgesHtml;
+    refs.badgesEl.innerHTML = badgesHtml;
+  }
+
+  const metaText = `${detailText}${tunnelError && h.tunnel.lastError ? ` · 隧道错误: ${h.tunnel.lastError}` : ''}`;
+  if (refs.lastMetaText !== metaText) {
+    refs.lastMetaText = metaText;
+    refs.metaEl.textContent = metaText;
+  }
+
+  const busy = isJobBusy(job);
+  const deployText = ins && typeof ins !== 'string' && ins.targetInstalled ? '重新校验/推送' : `一键部署 ${targetVer}`;
+  if (refs.lastDeployText !== deployText) {
+    refs.lastDeployText = deployText;
+    refs.deployBtn.textContent = deployText;
+  }
+  if (refs.lastDeployDisabled !== busy) {
+    refs.lastDeployDisabled = busy;
+    refs.deployBtn.disabled = busy;
+  }
+
+  patchCardJobProgress(refs, job);
 
   const draft = hostDrafts.get(h.alias);
   const mode = draft?.proxyMode ?? h.settings.proxyMode;
   const directUrl = draft?.directProxyUrl ?? (h.settings.directProxyUrl || '');
-  const localPort = draft?.localProxyPort ?? (h.settings.localProxyPort ?? 7897);
-  const remotePort = draft?.remoteTunnelPort ?? (h.settings.remoteTunnelPort ?? 17897);
-  const detailsOpen = openProxyPanels.has(h.alias) ? 'open' : '';
+  const localPort = String(draft?.localProxyPort ?? (h.settings.localProxyPort ?? 7897));
+  const remotePort = String(draft?.remoteTunnelPort ?? (h.settings.remoteTunnelPort ?? 17897));
 
-  const busy = job && !['done', 'error', 'cancelled'].includes(job.stage);
+  const shouldBeOpen = openProxyPanels.has(h.alias);
+  if (refs.proxyDetails.open !== shouldBeOpen) {
+    refs.proxyDetails.open = shouldBeOpen;
+  }
 
-  return `
-  <div class="host-card" data-host="${esc(h.alias)}">
-    <div class="host-head">
-      <div>
-        <div class="host-title-row">
-          <span class="host-alias">${esc(h.alias)}</span>
-          ${gitBadge}
-          ${badge}
-          ${tunnelBadge}
-        </div>
-        <div class="host-meta">${esc(detailText)}${tunnelError && h.tunnel.lastError ? ` · 隧道错误: ${esc(h.tunnel.lastError)}` : ''}</div>
-      </div>
-      <div class="host-actions">
-        <button class="btn btn-secondary btn-sm" data-inspect="${esc(h.alias)}">检测</button>
-        <button class="btn btn-primary btn-sm" data-deploy="${esc(h.alias)}" ${busy ? 'disabled' : ''}>
-          ${ins && typeof ins !== 'string' && ins.targetInstalled ? '重新校验/推送' : `一键部署 ${esc(targetVer)}`}
-        </button>
-      </div>
-    </div>
+  const summaryText = `运行时代理 & 反向隧道（当前模式: ${mode}）`;
+  if (refs.lastSummaryText !== summaryText) {
+    refs.lastSummaryText = summaryText;
+    refs.proxySummary.textContent = summaryText;
+  }
 
-    ${
-      job
-        ? `<div class="progress-wrap${job.stage === 'error' ? ' progress-error' : ''}">
-          <div class="progress-bar-bg"><div class="progress-bar-fill" style="width:${job.percent}%"></div></div>
-          <div class="progress-text">
-            <span>${esc(job.stage === 'error' ? job.message || job.error || '任务失败' : job.message)}</span>
-            <span>${job.percent}% · ${fmtBytes(job.bytes)}/${fmtBytes(job.totalBytes)} · ${fmtBytes(job.speedBps)}/s
-              ${busy ? `<button class="btn btn-danger btn-sm" data-cancel-job="${esc(job.id)}">取消</button>` : ''}
-            </span>
-          </div>
-        </div>`
-        : ''
+  // Never overwrite form controls while the user has unsaved edits or active focus/dropdown open.
+  if (!draft) {
+    if (document.activeElement !== refs.modeSelect && refs.modeSelect.value !== mode) {
+      refs.modeSelect.value = mode;
     }
+    if (document.activeElement !== refs.directUrlInput && refs.directUrlInput.value !== directUrl) {
+      refs.directUrlInput.value = directUrl;
+    }
+    if (document.activeElement !== refs.localPortInput && refs.localPortInput.value !== localPort) {
+      refs.localPortInput.value = localPort;
+    }
+    if (document.activeElement !== refs.remotePortInput && refs.remotePortInput.value !== remotePort) {
+      refs.remotePortInput.value = remotePort;
+    }
+  }
 
-    <details class="proxy-panel" data-proxy-details="${esc(h.alias)}" ${detailsOpen}>
-      <summary>运行时代理 &amp; 反向隧道（当前模式: ${esc(mode)}）</summary>
-      <div class="proxy-grid">
-        <select data-proxy-mode="${esc(h.alias)}">
-          <option value="none" ${mode === 'none' ? 'selected' : ''}>仅部署后端（不改远端代理）</option>
-          <option value="direct_proxy" ${mode === 'direct_proxy' ? 'selected' : ''}>直连代理 IP（写入 ~/.pam_environment）</option>
-          <option value="ssh_reverse_tunnel" ${mode === 'ssh_reverse_tunnel' ? 'selected' : ''}>独立后台 SSH 反向隧道（不改 ~/.ssh/config）</option>
-        </select>
-        <input class="inline-input" data-direct-url="${esc(h.alias)}" type="text" placeholder="直连代理 http://IP:7897" value="${esc(directUrl)}" />
-        <input class="inline-input" style="width:90px" data-local-port="${esc(h.alias)}" type="number" title="本机代理端口" value="${esc(localPort)}" />
-        <input class="inline-input" style="width:95px" data-remote-port="${esc(h.alias)}" type="number" title="远端回环端口" value="${esc(remotePort)}" />
-        <button class="btn btn-secondary btn-sm" data-apply-proxy="${esc(h.alias)}">应用并测试</button>
-        <button class="btn ${tunnelRunning ? 'btn-danger' : 'btn-secondary'} btn-sm" data-toggle-tunnel="${esc(h.alias)}" data-running="${tunnelRunning ? '1' : '0'}">
-          ${tunnelRunning ? '停止隧道' : '启动隧道'}
-        </button>
-      </div>
-    </details>
-  </div>`;
+  const tunnelKey = tunnelRunning ? '1' : '0';
+  if (refs.lastTunnelKey !== tunnelKey) {
+    refs.lastTunnelKey = tunnelKey;
+    refs.toggleTunnelBtn.dataset.running = tunnelKey;
+    refs.toggleTunnelBtn.className = `btn ${tunnelRunning ? 'btn-danger' : 'btn-secondary'} btn-sm`;
+    refs.toggleTunnelBtn.textContent = tunnelRunning ? '停止隧道' : '启动隧道';
+  }
 }
 
-function bindCardEvents() {
-  document.querySelectorAll<HTMLDetailsElement>('[data-proxy-details]').forEach((det) => {
-    det.addEventListener('toggle', () => {
-      const h = det.dataset.proxyDetails!;
-      if (det.open) openProxyPanels.add(h);
-      else openProxyPanels.delete(h);
-    });
+function patchSingleHost(host: string) {
+  if (!panelState) return;
+  const item = panelState.hosts.find((h) => h.alias === host);
+  const refs = hostCards.get(host);
+  if (item && refs) {
+    patchHostCard(refs, item);
+  } else {
+    renderHostList();
+  }
+}
+
+function renderHostList() {
+  if (!panelState) return;
+  const filter = ((document.getElementById('searchInput') as HTMLInputElement).value || '').trim().toLowerCase();
+  const hosts = panelState.hosts.filter(
+    (h) =>
+      !filter ||
+      h.alias.toLowerCase().includes(filter) ||
+      (h.hostName && h.hostName.toLowerCase().includes(filter))
+  );
+
+  const hostListEl = document.getElementById('hostList')!;
+  if (hosts.length === 0) {
+    for (const refs of hostCards.values()) {
+      refs.root.remove();
+    }
+    if (!hostListEl.querySelector('[data-empty-hosts]')) {
+      hostListEl.innerHTML = `<div class="host-card" data-empty-hosts="1">未找到匹配的 SSH 主机，可在上方输入 user@host 添加。</div>`;
+    }
+    return;
+  }
+
+  hostListEl.querySelector('[data-empty-hosts]')?.remove();
+  const visibleAliases = new Set(hosts.map((h) => h.alias));
+
+  for (const [alias, refs] of hostCards.entries()) {
+    if (!visibleAliases.has(alias)) {
+      refs.root.remove();
+    }
+  }
+
+  hosts.forEach((h, idx) => {
+    let refs = hostCards.get(h.alias);
+    if (!refs) {
+      refs = createHostCard(h.alias);
+      hostCards.set(h.alias, refs);
+    }
+    patchHostCard(refs, h);
+    const currentAtIdx = hostListEl.children[idx] ?? null;
+    if (currentAtIdx !== refs.root) {
+      hostListEl.insertBefore(refs.root, currentAtIdx);
+    }
   });
-  const saveDraft = (host: string) => {
-    const modeEl = document.querySelector(`[data-proxy-mode="${CSS.escape(host)}"]`) as HTMLSelectElement | null;
-    const urlEl = document.querySelector(`[data-direct-url="${CSS.escape(host)}"]`) as HTMLInputElement | null;
-    const lpEl = document.querySelector(`[data-local-port="${CSS.escape(host)}"]`) as HTMLInputElement | null;
-    const rpEl = document.querySelector(`[data-remote-port="${CSS.escape(host)}"]`) as HTMLInputElement | null;
-    if (!modeEl) return;
-    hostDrafts.set(host, {
-      proxyMode: modeEl.value as HostSettings['proxyMode'],
-      directProxyUrl: urlEl?.value ?? '',
-      localProxyPort: Number(lpEl?.value) || 7897,
-      remoteTunnelPort: Number(rpEl?.value) || 17897,
-    });
-  };
-  document.querySelectorAll<HTMLElement>('[data-proxy-mode], [data-direct-url], [data-local-port], [data-remote-port]').forEach((el) => {
-    const host = el.dataset.proxyMode || el.dataset.directUrl || el.dataset.localPort || el.dataset.remotePort!;
-    el.addEventListener('change', () => saveDraft(host));
-    el.addEventListener('input', () => saveDraft(host));
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-inspect]').forEach((btn) => {
-    btn.onclick = () => void runInspect(btn.dataset.inspect!);
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-deploy]').forEach((btn) => {
-    btn.onclick = () => void startDeploy(btn.dataset.deploy!);
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-cancel-job]').forEach((btn) => {
-    btn.onclick = () => void callTool('app_cancel_job', { jobId: btn.dataset.cancelJob! }).catch((e) => showNotice('error', e.message));
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-del-cache]').forEach((btn) => {
-    btn.onclick = async () => {
-      try {
-        const [version, arch] = (btn.dataset.delCache || '').split('|');
-        await callTool('cache_manage', { action: 'delete', version, arch });
-        await refreshPanel();
-      } catch (e) {
-        showNotice('error', e instanceof Error ? e.message : String(e));
-      }
-    };
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-apply-proxy]').forEach((btn) => {
-    btn.onclick = () => void applyHostProxy(btn.dataset.applyProxy!);
-  });
-  document.querySelectorAll<HTMLButtonElement>('[data-toggle-tunnel]').forEach((btn) => {
-    btn.onclick = () => void toggleTunnel(btn.dataset.toggleTunnel!, btn.dataset.running === '1');
-  });
+}
+
+function render() {
+  if (!panelState) return;
+  const verInput = document.getElementById('verInput') as HTMLInputElement;
+  const proxyInput = document.getElementById('proxyInput') as HTMLInputElement;
+  if (document.activeElement !== verInput) {
+    verInput.value = panelState.state.targetVersionOverride || panelState.localAgy.version || '';
+  }
+  if (document.activeElement !== proxyInput) {
+    proxyInput.value = panelState.state.globalProxy || 'auto';
+  }
+
+  const totalCacheBytes = panelState.cache.reduce((s, c) => s + c.size, 0);
+  const summaryHtml = `
+    <span class="summary-pill">本机 AGY: <b>${esc(panelState.localAgy.version || '未检测到')}</b> (${esc(panelState.localAgy.channel)})</span>
+    <span class="summary-pill">目标版本: <b>${esc(panelState.targetVersion || '未设定')}</b></span>
+    <span class="summary-pill">实际下载代理: <b>${esc(panelState.detectedProxy.url || '直连')}</b> (${esc(panelState.detectedProxy.source)})</span>
+    <span class="summary-pill">本地缓存: <b>${panelState.cache.length}</b> 项 / ${fmtBytes(totalCacheBytes)}</span>
+  `;
+  if (lastSummaryHtml !== summaryHtml) {
+    lastSummaryHtml = summaryHtml;
+    document.getElementById('summaryBar')!.innerHTML = summaryHtml;
+  }
+
+  renderHostList();
+  patchDownloadJobProgress(activeJobs.get('__download__'));
+
+  const cacheHtml =
+    panelState.cache.length === 0
+      ? `<div class="host-meta">暂无本地缓存；点击右上“预下载”或直接部署主机时会自动下载缓存。</div>`
+      : panelState.cache
+          .map(
+            (c) => `<div class="cache-item">
+          <div><b>${esc(c.version)}</b> · ${esc(c.arch)} · ${fmtBytes(c.size)} · <code>${esc(c.sha256.slice(0, 12))}</code></div>
+          <button class="btn btn-secondary btn-sm" data-del-cache="${esc(c.version)}|${esc(c.arch)}">删除</button>
+        </div>`
+          )
+          .join('');
+  if (lastCacheHtml !== cacheHtml) {
+    lastCacheHtml = cacheHtml;
+    document.getElementById('cacheList')!.innerHTML = cacheHtml;
+  }
+
+  const logsHtml = (panelState.state.recentLogs || [])
+    .slice()
+    .reverse()
+    .map(
+      (l) =>
+        `<div>[${esc(l.time.slice(11, 19))}] [${esc(l.level)}] ${l.host ? `(${esc(l.host)}) ` : ''}${esc(l.message || '(无详细信息)')}</div>`
+    )
+    .join('');
+  if (lastLogsHtml !== logsHtml) {
+    lastLogsHtml = logsHtml;
+    document.getElementById('logList')!.innerHTML = logsHtml;
+  }
 }
 
 async function runInspect(host: string) {
   inspections.set(host, 'loading');
-  render();
+  patchSingleHost(host);
   try {
     const data = await callTool('inspect_host', { host });
     if (data?.inspection) {
@@ -415,13 +610,22 @@ async function runInspect(host: string) {
       targetInstalled: false,
     });
   }
-  render();
+  patchSingleHost(host);
+}
+
+function hydrateActiveJobsFromState() {
+  if (!panelState?.jobs) return;
+  for (const job of panelState.jobs) {
+    if (!isJobBusy(job)) continue;
+    const key = job.kind === 'download' ? '__download__' : job.host || job.id;
+    activeJobs.set(key, job);
+  }
 }
 
 function syncJobsFromPanelState() {
   if (!panelState?.jobs) return;
   for (const job of panelState.jobs) {
-    if (['done', 'error', 'cancelled'].includes(job.stage)) continue;
+    if (!isJobBusy(job)) continue;
     const key = job.kind === 'download' ? '__download__' : job.host || job.id;
     activeJobs.set(key, job);
     if (!pollingJobs.has(job.id)) {
@@ -456,7 +660,7 @@ async function pollJob(key: string, jobId: string) {
         const job = data?.job as JobSnapshot | undefined;
         if (!job) break;
         activeJobs.set(key, job);
-        render();
+        updateJobProgress(key, job);
         if (['done', 'error', 'cancelled'].includes(job.stage)) {
           if (job.stage === 'error') {
             showNotice('error', `${key === '__download__' ? '预下载' : key} 失败: ${job.error || job.message || '未知错误'}`);
@@ -487,7 +691,7 @@ async function startDeploy(host: string) {
     const job = data?.job as JobSnapshot | undefined;
     if (job) {
       activeJobs.set(host, job);
-      render();
+      updateJobProgress(host, job);
       void pollJob(host, job.id);
     }
   } catch (e) {
@@ -504,7 +708,7 @@ async function startPreDownload(arch: 'x64' | 'arm64') {
     const job = data?.job as JobSnapshot | undefined;
     if (job) {
       activeJobs.set('__download__', job);
-      render();
+      updateJobProgress('__download__', job);
       void pollJob('__download__', job.id);
     }
   } catch (e) {
@@ -515,13 +719,12 @@ async function startPreDownload(arch: 'x64' | 'arm64') {
 async function applyHostProxy(host: string) {
   clearNotice();
   try {
-    const mode = (document.querySelector(`[data-proxy-mode="${CSS.escape(host)}"]`) as HTMLSelectElement).value as
-      | 'none'
-      | 'direct_proxy'
-      | 'ssh_reverse_tunnel';
-    const directProxyUrl = (document.querySelector(`[data-direct-url="${CSS.escape(host)}"]`) as HTMLInputElement).value.trim();
-    const localProxyPort = Number((document.querySelector(`[data-local-port="${CSS.escape(host)}"]`) as HTMLInputElement).value) || 7897;
-    const remoteTunnelPort = Number((document.querySelector(`[data-remote-port="${CSS.escape(host)}"]`) as HTMLInputElement).value) || 17897;
+    const refs = hostCards.get(host);
+    if (!refs) return;
+    const mode = refs.modeSelect.value as 'none' | 'direct_proxy' | 'ssh_reverse_tunnel';
+    const directProxyUrl = refs.directUrlInput.value.trim();
+    const localProxyPort = Number(refs.localPortInput.value) || 7897;
+    const remoteTunnelPort = Number(refs.remotePortInput.value) || 17897;
 
     await callTool('app_save_settings', {
       host,
@@ -569,8 +772,9 @@ async function applyHostProxy(host: string) {
 async function toggleTunnel(host: string, isRunning: boolean) {
   clearNotice();
   try {
-    const localProxyPort = Number((document.querySelector(`[data-local-port="${CSS.escape(host)}"]`) as HTMLInputElement).value) || 7897;
-    const remoteTunnelPort = Number((document.querySelector(`[data-remote-port="${CSS.escape(host)}"]`) as HTMLInputElement).value) || 17897;
+    const refs = hostCards.get(host);
+    const localProxyPort = Number(refs?.localPortInput.value) || 7897;
+    const remoteTunnelPort = Number(refs?.remotePortInput.value) || 17897;
     await callTool('tunnel_control', {
       action: isRunning ? 'stop' : 'start',
       host,
@@ -585,7 +789,7 @@ async function toggleTunnel(host: string, isRunning: boolean) {
 }
 
 function wireToolbar() {
-  document.getElementById('searchInput')!.addEventListener('input', render);
+  document.getElementById('searchInput')!.addEventListener('input', renderHostList);
   document.getElementById('saveGlobalBtn')!.addEventListener('click', async () => {
     try {
       const targetVersionOverride = (document.getElementById('verInput') as HTMLInputElement).value.trim();
@@ -593,6 +797,7 @@ function wireToolbar() {
       const data = await callTool('app_save_settings', { targetVersionOverride, globalProxy });
       if (data) {
         panelState = data as unknown as PanelState;
+        syncJobsFromPanelState();
         render();
         showNotice('info', '全局设置已保存');
       }
@@ -633,6 +838,25 @@ function wireToolbar() {
       showNotice('error', e instanceof Error ? e.message : String(e));
     }
   });
+  document.getElementById('dlCancelBtn')!.addEventListener('click', () => {
+    const jobId = (document.getElementById('dlCancelBtn') as HTMLButtonElement).dataset.cancelJob;
+    if (jobId) {
+      void callTool('app_cancel_job', { jobId }).catch((e) =>
+        showNotice('error', e instanceof Error ? e.message : String(e))
+      );
+    }
+  });
+  document.getElementById('cacheList')!.addEventListener('click', async (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-del-cache]');
+    if (!btn) return;
+    try {
+      const [version, arch] = (btn.dataset.delCache || '').split('|');
+      await callTool('cache_manage', { action: 'delete', version, arch });
+      await refreshPanel();
+    } catch (e) {
+      showNotice('error', e instanceof Error ? e.message : String(e));
+    }
+  });
 }
 
 let gotInitialResult = false;
@@ -652,15 +876,23 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot() {
   wireToolbar();
+  const preloaded = (window as unknown as { __INITIAL_PANEL_STATE__?: PanelState | null }).__INITIAL_PANEL_STATE__;
+  if (preloaded) {
+    panelState = preloaded;
+    hydrateActiveJobsFromState();
+    render();
+  }
+
   try {
     await app.connect();
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    syncJobsFromPanelState();
 
     setTimeout(() => {
-      if (!gotInitialResult) void refreshPanel();
-    }, 400);
+      if (!gotInitialResult && !panelState) void refreshPanel();
+    }, 150);
   } catch (e) {
     showNotice('error', `面板连接失败: ${e instanceof Error ? e.message : String(e)}`);
   }

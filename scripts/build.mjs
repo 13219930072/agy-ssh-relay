@@ -20,6 +20,17 @@ await esbuild.build({
   },
 });
 
+const stripUnusedZodLocales = {
+  name: 'strip-unused-zod-locales',
+  setup(build) {
+    build.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, (args) => ({
+      contents: 'export { default as en } from "./en.js";',
+      resolveDir: path.dirname(args.path),
+      loader: 'js',
+    }));
+  },
+};
+
 const uiResult = await esbuild.build({
   entryPoints: [path.join(root, 'src', 'ui', 'panel.ts')],
   bundle: true,
@@ -28,6 +39,7 @@ const uiResult = await esbuild.build({
   target: 'es2022',
   format: 'iife',
   minify: true,
+  plugins: [stripUnusedZodLocales],
 });
 
 const jsCode = uiResult.outputFiles[0].text;

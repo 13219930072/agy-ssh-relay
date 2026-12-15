@@ -53,6 +53,22 @@ describe('MCP server startup safety', () => {
       expect(elapsed).toBeLessThan(2000);
       expect(openRes.structuredContent).toBeDefined();
       expect(Array.isArray(openRes.structuredContent.hosts)).toBe(true);
+
+      const t1 = Date.now();
+      const secondOpen = await rpc('tools/call', { name: 'open_panel', arguments: {} });
+      expect(Date.now() - t1).toBeLessThan(300);
+      expect(secondOpen.structuredContent).toBeDefined();
+
+      const resRead = await rpc('resources/read', { uri: 'ui://agy-ssh-relay/panel.html' });
+      const html: string = resRead.contents?.[0]?.text ?? '';
+      expect(Buffer.byteLength(html, 'utf8')).toBeLessThan(210 * 1024);
+      expect(html).toContain('id="downloadProgress"');
+      expect(html).not.toContain('window.__INITIAL_PANEL_STATE__ = null;');
+      const match = html.match(/window\.__INITIAL_PANEL_STATE__\s*=\s*(\{[\s\S]*?\});<\/script>/);
+      expect(match).not.toBeNull();
+      const hydrated = JSON.parse(match![1]);
+      expect(Array.isArray(hydrated.hosts)).toBe(true);
+      expect(hydrated.localAgy).toBeDefined();
     } finally {
       child.kill();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -62,6 +62,13 @@ async function readWindowsInternetProxy(): Promise<string | null> {
   }
 }
 
+const AUTO_PROXY_CACHE_TTL_MS = 15_000;
+let cachedAutoProxy: { value: DetectedProxy; expiresAt: number; envKey: string } | null = null;
+
+export function invalidateProxyCache(): void {
+  cachedAutoProxy = null;
+}
+
 export async function detectLocalProxy(configuredProxy?: string): Promise<DetectedProxy> {
   const cfg = configuredProxy?.trim();
   if (cfg && cfg !== 'auto') {
@@ -75,21 +82,35 @@ export async function detectLocalProxy(configuredProxy?: string): Promise<Detect
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
     process.env.HTTP_PROXY ||
-    process.env.http_proxy;
-  if (envProxy?.trim()) {
-    return { url: normalizeProxyUrl(envProxy), source: 'env' };
+    process.env.http_proxy ||
+    '';
+
+  if (cachedAutoProxy && cachedAutoProxy.expiresAt > Date.now() && cachedAutoProxy.envKey === envProxy) {
+    return cachedAutoProxy.value;
   }
 
-  const winProxy = await readWindowsInternetProxy();
-  if (winProxy) {
-    return { url: winProxy, source: 'windows_registry' };
-  }
-
-  for (const port of [7897, 7890]) {
-    if (await isTcpPortOpen('127.0.0.1', port)) {
-      return { url: `http://127.0.0.1:${port}`, source: 'local_probe' };
+  let detected: DetectedProxy;
+  if (envProxy.trim()) {
+    detected = { url: normalizeProxyUrl(envProxy), source: 'env' };
+  } else {
+    const winProxy = await readWindowsInternetProxy();
+    if (winProxy) {
+      detected = { url: winProxy, source: 'windows_registry' };
+    } else {
+      const ports = [7897, 7890];
+      const openResults = await Promise.all(ports.map((port) => isTcpPortOpen('127.0.0.1', port)));
+      const openIdx = openResults.findIndex(Boolean);
+      detected =
+        openIdx >= 0
+          ? { url: `http://127.0.0.1:${ports[openIdx]}`, source: 'local_probe' }
+          : { url: null, source: 'direct' };
     }
   }
 
-  return { url: null, source: 'direct' };
+  cachedAutoProxy = {
+    value: detected,
+    expiresAt: Date.now() + AUTO_PROXY_CACHE_TTL_MS,
+    envKey: envProxy,
+  };
+  return detected;
 }

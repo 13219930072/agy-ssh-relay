@@ -15,7 +15,7 @@ import {
 } from './core/downloader.js';
 import { formatError } from './core/errors.js';
 import { JobStore } from './core/jobStore.js';
-import { detectLocalProxy } from './core/proxyDetect.js';
+import { detectLocalProxy, invalidateProxyCache } from './core/proxyDetect.js';
 import { configureRemoteProxy } from './core/remoteProxy.js';
 import { parseSshConfig } from './core/sshConfig.js';
 import { inspectHost, validateHost, validateSafeName } from './core/sshExec.js';
@@ -32,6 +32,8 @@ function parseDataDirArg(): string {
   return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-ssh-relay', '.data');
 }
 
+let cachedPanelHtml: { target: string; mtimeMs: number; html: string } | null = null;
+
 function loadPanelHtml(): string {
   const envPath = process.env.AGY_SSH_RELAY_PANEL_HTML;
   const distPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'panel.html');
@@ -39,7 +41,27 @@ function loadPanelHtml(): string {
   if (!fs.existsSync(target)) {
     return '<!doctype html><html><body><h3>AGY SSH Relay UI not built yet. Run npm run build.</h3></body></html>';
   }
-  return fs.readFileSync(target, 'utf8');
+  try {
+    const mtimeMs = fs.statSync(target).mtimeMs;
+    if (cachedPanelHtml && cachedPanelHtml.target === target && cachedPanelHtml.mtimeMs === mtimeMs) {
+      return cachedPanelHtml.html;
+    }
+    const html = fs.readFileSync(target, 'utf8');
+    cachedPanelHtml = { target, mtimeMs, html };
+    return html;
+  } catch {
+    return fs.readFileSync(target, 'utf8');
+  }
+}
+
+function injectInitialPanelState(html: string, payload: Record<string, unknown>): string {
+  const safeJson = JSON.stringify(payload)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  return html.replace('/*__INITIAL_STATE_JSON__*/null', () => safeJson);
 }
 
 function jsonTextResult(summary: string, data: Record<string, unknown>) {
@@ -127,15 +149,18 @@ export async function createRelayServer(dataDir: string) {
       mimeType: 'text/html;profile=mcp-app',
       _meta: { ui: { prefersBorder: false } },
     },
-    async () => ({
-      contents: [
-        {
-          uri: PANEL_URI,
-          mimeType: 'text/html;profile=mcp-app',
-          text: loadPanelHtml(),
-        },
-      ],
-    })
+    async () => {
+      const payload = await buildPanelPayload();
+      return {
+        contents: [
+          {
+            uri: PANEL_URI,
+            mimeType: 'text/html;profile=mcp-app',
+            text: injectInitialPanelState(loadPanelHtml(), { ...payload, focusHost: null }),
+          },
+        ],
+      };
+    }
   );
 
   server.registerTool(
@@ -586,6 +611,9 @@ export async function createRelayServer(dataDir: string) {
         targetVersionOverride !== undefined ||
         keepVersions !== undefined
       ) {
+        if (globalProxy !== undefined) {
+          invalidateProxyCache();
+        }
         stateStore.updateGlobal({ globalProxy, targetVersionOverride, keepVersions });
       }
       if (host && hostSettings) {
@@ -595,6 +623,16 @@ export async function createRelayServer(dataDir: string) {
       return jsonTextResult('设置已保存', payload);
     }
   );
+
+  // Pre-warm ASAR/proxy/HTML caches right after startup without blocking initialize.
+  setImmediate(() => {
+    void buildPanelPayload().catch(() => {});
+    try {
+      loadPanelHtml();
+    } catch {
+      // ignore
+    }
+  });
 
   return { server, tunnelManager, jobStore };
 }

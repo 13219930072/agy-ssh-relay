@@ -27,7 +27,9 @@
       </div>
     </header>
 
-    <section class="summary-bar" id="summaryBar"></section>
+    <section class="summary-bar" id="summaryBar">
+      <span class="summary-pill">正在加载本机与主机状态...</span>
+    </section>
 
     <div id="noticeBar" class="notice-bar hidden"></div>
 
@@ -50,6 +52,16 @@
           <button id="pruneCacheBtn" class="btn btn-secondary btn-sm">清理旧缓存</button>
         </div>
       </div>
+      <div id="downloadProgress" class="progress-wrap hidden">
+        <div class="progress-bar-bg"><div id="dlProgressFill" class="progress-bar-fill" style="width:0%"></div></div>
+        <div class="progress-text">
+          <span id="dlProgressMsg"></span>
+          <span>
+            <span id="dlProgressStats"></span>
+            <button id="dlCancelBtn" class="btn btn-danger btn-sm hidden">取消</button>
+          </span>
+        </div>
+      </div>
       <div id="cacheList" class="cache-list"></div>
       <details class="logs-box">
         <summary>最近操作日志</summary>
@@ -57,6 +69,7 @@
       </details>
     </section>
   </div>
+  <script>window.__INITIAL_PANEL_STATE__ = /*__INITIAL_STATE_JSON__*/null;</script>
   <script>/*__INLINE_JS__*/</script>
 </body>
 </html>

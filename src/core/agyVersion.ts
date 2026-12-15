@@ -105,9 +105,39 @@ export function candidateAsarPaths(): string[] {
   return paths;
 }
 
+const AGY_CACHE_TTL_MS = 30_000;
+let cachedDefaultAgy: {
+  value: LocalAgyInfo;
+  asarPath: string | null;
+  mtimeMs: number;
+  envVer: string;
+  envAsar: string;
+  checkedAt: number;
+} | null = null;
+
 export function detectLocalAgy(overrideAsarPath?: string): LocalAgyInfo {
-  const envVer = process.env.ANTIGRAVITY_SSH_LS_VERSION?.trim();
+  const envVer = process.env.ANTIGRAVITY_SSH_LS_VERSION?.trim() ?? '';
+  const envAsar = process.env.ANTIGRAVITY_ASAR_PATH?.trim() ?? '';
+
+  if (!overrideAsarPath && cachedDefaultAgy && Date.now() - cachedDefaultAgy.checkedAt < AGY_CACHE_TTL_MS) {
+    if (cachedDefaultAgy.envVer === envVer && cachedDefaultAgy.envAsar === envAsar) {
+      if (!cachedDefaultAgy.asarPath) {
+        return cachedDefaultAgy.value;
+      }
+      try {
+        const st = fs.statSync(cachedDefaultAgy.asarPath);
+        if (st.mtimeMs === cachedDefaultAgy.mtimeMs) {
+          return cachedDefaultAgy.value;
+        }
+      } catch {
+        // fall through to refresh
+      }
+    }
+  }
+
   const candidates = overrideAsarPath ? [overrideAsarPath] : candidateAsarPaths();
+  let result: LocalAgyInfo | null = null;
+  let matchedMtimeMs = 0;
 
   for (const asarPath of candidates) {
     if (!asarPath || !fs.existsSync(asarPath)) continue;
@@ -125,36 +155,51 @@ export function detectLocalAgy(overrideAsarPath?: string): LocalAgyInfo {
       }
       const version = envVer || pkg.version?.trim() || null;
       if (version) {
-        return {
+        matchedMtimeMs = fs.statSync(asarPath).mtimeMs;
+        result = {
           found: true,
           version,
           channel,
           asarPath,
           source: envVer ? 'env_version' : 'asar',
         };
+        break;
       }
     } catch {
       // Try next candidate
     }
   }
 
-  if (envVer) {
-    return {
-      found: true,
-      version: envVer,
-      channel: 'stable',
-      asarPath: null,
-      source: 'env_version',
+  if (!result) {
+    result = envVer
+      ? {
+          found: true,
+          version: envVer,
+          channel: 'stable',
+          asarPath: null,
+          source: 'env_version',
+        }
+      : {
+          found: false,
+          version: null,
+          channel: 'stable',
+          asarPath: null,
+          source: 'not_found',
+        };
+  }
+
+  if (!overrideAsarPath) {
+    cachedDefaultAgy = {
+      value: result,
+      asarPath: result.asarPath,
+      mtimeMs: matchedMtimeMs,
+      envVer,
+      envAsar,
+      checkedAt: Date.now(),
     };
   }
 
-  return {
-    found: false,
-    version: null,
-    channel: 'stable',
-    asarPath: null,
-    source: 'not_found',
-  };
+  return result;
 }
 
 function parseReleaseParts(version: string): bigint[] | null {

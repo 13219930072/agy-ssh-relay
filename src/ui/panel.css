@@ -1,5 +1,22 @@
 :root {
   color-scheme: light dark;
+  --fb-bg: #ffffff;
+  --fb-bg-2: #f6f8fa;
+  --fb-bg-3: #eaeef2;
+  --fb-text: #1f2328;
+  --fb-text-2: #57606a;
+  --fb-border: #d0d7de;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fb-bg: #0d1117;
+    --fb-bg-2: #161b22;
+    --fb-bg-3: #21262d;
+    --fb-text: #e6edf3;
+    --fb-text-2: #8b949e;
+    --fb-border: #30363d;
+  }
 }
 
 * {
@@ -9,8 +26,8 @@
 body {
   margin: 0;
   padding: 14px;
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1f2328);
+  background: var(--color-background-primary, var(--fb-bg));
+  color: var(--color-text-primary, var(--fb-text));
   font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
   font-size: 13px;
   line-height: 1.45;
@@ -32,8 +49,8 @@ body {
   gap: 10px;
   padding: 12px 14px;
   border-radius: 10px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-secondary, var(--fb-bg-2));
+  border: 1px solid var(--color-border-primary, var(--fb-border));
 }
 
 .brand-title {
@@ -43,7 +60,7 @@ body {
 
 .brand-sub {
   font-size: 12px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .topbar-controls {
@@ -58,7 +75,7 @@ body {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .ctrl-chip input,
@@ -67,9 +84,9 @@ body {
 select {
   padding: 5px 8px;
   border-radius: 6px;
-  border: 1px solid var(--color-border-primary, #d0d7de);
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1f2328);
+  border: 1px solid var(--color-border-primary, var(--fb-border));
+  background: var(--color-background-primary, var(--fb-bg));
+  color: var(--color-text-primary, var(--fb-text));
   font-size: 12px;
 }
 
@@ -82,14 +99,14 @@ select {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 12px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .summary-pill {
   padding: 4px 10px;
   border-radius: 999px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-secondary, var(--fb-bg-2));
+  border: 1px solid var(--color-border-primary, var(--fb-border));
 }
 
 .hidden {
@@ -104,8 +121,8 @@ select {
   justify-content: space-between;
   align-items: flex-start;
   gap: 8px;
-  border: 1px solid var(--color-border-primary, #d0d7de);
-  background: var(--color-background-secondary, #f6f8fa);
+  border: 1px solid var(--color-border-primary, var(--fb-border));
+  background: var(--color-background-secondary, var(--fb-bg-2));
 }
 
 .notice-error {
@@ -128,8 +145,8 @@ select {
   margin-top: 6px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--color-background-primary, #ffffff);
-  color: var(--color-text-primary, #1f2328);
+  background: var(--color-background-primary, var(--fb-bg));
+  color: var(--color-text-primary, var(--fb-text));
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   word-break: break-all;
@@ -160,7 +177,7 @@ select {
 .btn {
   padding: 6px 11px;
   border-radius: 6px;
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  border: 1px solid var(--color-border-primary, var(--fb-border));
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -174,18 +191,18 @@ select {
 
 .btn-primary {
   background: var(--color-text-info, #0969da);
-  color: #ffffff;
+  color: var(--fb-bg);
   border-color: transparent;
 }
 
 .btn-secondary {
-  background: var(--color-background-tertiary, #eaeef2);
-  color: var(--color-text-primary, #1f2328);
+  background: var(--color-background-tertiary, var(--fb-bg-3));
+  color: var(--color-text-primary, var(--fb-text));
 }
 
 .btn-danger {
   background: var(--color-text-danger, #cf222e);
-  color: #ffffff;
+  color: var(--fb-bg);
   border-color: transparent;
 }
 
@@ -203,8 +220,8 @@ select {
 .host-card {
   padding: 12px 14px;
   border-radius: 10px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-secondary, var(--fb-bg-2));
+  border: 1px solid var(--color-border-primary, var(--fb-border));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -232,7 +249,7 @@ select {
 
 .host-meta {
   font-size: 12px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .badge {
@@ -258,8 +275,8 @@ select {
 }
 
 .badge-muted {
-  background: var(--color-background-tertiary, #eaeef2);
-  color: var(--color-text-secondary, #57606a);
+  background: var(--color-background-tertiary, var(--fb-bg-3));
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .host-actions {
@@ -278,7 +295,7 @@ select {
   width: 100%;
   height: 7px;
   border-radius: 999px;
-  background: var(--color-background-tertiary, #eaeef2);
+  background: var(--color-background-tertiary, var(--fb-bg-3));
   overflow: hidden;
 }
 
@@ -300,18 +317,18 @@ select {
   display: flex;
   justify-content: space-between;
   font-size: 11px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .proxy-panel {
-  border-top: 1px dashed var(--color-border-primary, #d0d7de);
+  border-top: 1px dashed var(--color-border-primary, var(--fb-border));
   padding-top: 8px;
   font-size: 12px;
 }
 
 .proxy-panel summary {
   cursor: pointer;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
   font-weight: 600;
 }
 
@@ -326,8 +343,8 @@ select {
 .drawer {
   padding: 12px 14px;
   border-radius: 10px;
-  background: var(--color-background-secondary, #f6f8fa);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-secondary, var(--fb-bg-2));
+  border: 1px solid var(--color-border-primary, var(--fb-border));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -360,15 +377,15 @@ select {
   gap: 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--color-background-primary, #ffffff);
-  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-primary, var(--fb-bg));
+  border: 1px solid var(--color-border-primary, var(--fb-border));
   font-size: 12px;
 }
 
 .logs-box summary {
   cursor: pointer;
   font-size: 12px;
-  color: var(--color-text-secondary, #57606a);
+  color: var(--color-text-secondary, var(--fb-text-2));
 }
 
 .log-list {
