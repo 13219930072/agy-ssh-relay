@@ -47,6 +47,11 @@
       <div class="drawer-header">
         <strong>本地缓存 &amp; 预下载</strong>
         <div class="drawer-actions">
+          <label class="ctrl-chip" title="超过设定天数的本地缓存安装包会自动删除（0 表示关闭）">
+            <span>自动清理</span>
+            <input id="cacheDaysInput" type="number" min="0" max="90" style="width:54px" />
+            <span>天</span>
+          </label>
           <button id="predownloadX64Btn" class="btn btn-secondary btn-sm">预下载 x64</button>
           <button id="predownloadArm64Btn" class="btn btn-secondary btn-sm">预下载 arm64</button>
           <button id="pruneCacheBtn" class="btn btn-secondary btn-sm">清理旧缓存</button>

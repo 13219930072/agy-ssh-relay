@@ -487,6 +487,7 @@ export async function downloadServerBinary(opts: {
   customUrl?: string;
   force?: boolean;
   keepVersions?: number;
+  maxAgeDays?: number;
   signal?: AbortSignal;
   onProgress?: (p: DownloadProgress) => void;
 }): Promise<CacheEntry & { cacheHit: boolean }> {
@@ -503,6 +504,7 @@ async function downloadServerBinaryUnlocked(opts: {
   customUrl?: string;
   force?: boolean;
   keepVersions?: number;
+  maxAgeDays?: number;
   signal?: AbortSignal;
   onProgress?: (p: DownloadProgress) => void;
 }): Promise<CacheEntry & { cacheHit: boolean }> {
@@ -759,7 +761,7 @@ async function downloadServerBinaryUnlocked(opts: {
     'utf8'
   );
 
-  pruneCache(opts.dataDir, opts.keepVersions ?? 2);
+  pruneCache(opts.dataDir, opts.keepVersions ?? 2, opts.maxAgeDays ?? DEFAULT_CACHE_MAX_AGE_DAYS);
 
   return {
     version: opts.version,
@@ -819,9 +821,92 @@ export function listCache(dataDir: string): CacheEntry[] {
   return entries;
 }
 
-export function pruneCache(dataDir: string, keepVersions = 2): string[] {
+export const DEFAULT_CACHE_MAX_AGE_DAYS = 7;
+
+const ACTIVE_PART_GRACE_MS = 60 * 60 * 1000;
+
+export function pruneExpiredCache(
+  dataDir: string,
+  maxAgeDays = DEFAULT_CACHE_MAX_AGE_DAYS,
+  nowMs = Date.now()
+): string[] {
+  if (!Number.isFinite(maxAgeDays) || maxAgeDays <= 0) return [];
   const cacheRoot = path.join(dataDir, 'cache');
   if (!fs.existsSync(cacheRoot)) return [];
+
+  const maxAgeMs = maxAgeDays * 86_400_000;
+  const removed: string[] = [];
+
+  try {
+    for (const ver of fs.readdirSync(cacheRoot)) {
+      const verDir = path.join(cacheRoot, ver);
+      try {
+        if (!fs.statSync(verDir).isDirectory()) continue;
+        for (const arch of fs.readdirSync(verDir)) {
+          if (arch !== 'x64' && arch !== 'arm64') continue;
+          const archDir = path.join(verDir, arch);
+          try {
+            if (!fs.statSync(archDir).isDirectory()) continue;
+            const partPath = path.join(archDir, 'language_server.part');
+            if (fs.existsSync(partPath)) {
+              const partAge = nowMs - fs.statSync(partPath).mtimeMs;
+              if (partAge < ACTIVE_PART_GRACE_MS) {
+                continue;
+              }
+            }
+
+            const metaPath = path.join(archDir, 'meta.json');
+            const binPath = path.join(archDir, 'language_server');
+            let ts: number | null = null;
+            if (fs.existsSync(metaPath)) {
+              try {
+                const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<CacheEntry>;
+                if (meta.downloadedAt) {
+                  const parsedTs = Date.parse(meta.downloadedAt);
+                  if (Number.isFinite(parsedTs)) ts = parsedTs;
+                }
+              } catch {
+                // ignore corrupt meta
+              }
+            }
+            if (ts === null) {
+              if (fs.existsSync(binPath)) ts = fs.statSync(binPath).mtimeMs;
+              else if (fs.existsSync(partPath)) ts = fs.statSync(partPath).mtimeMs;
+              else ts = fs.statSync(archDir).mtimeMs;
+            }
+
+            if (nowMs - ts > maxAgeMs) {
+              fs.rmSync(archDir, { recursive: true, force: true });
+              removed.push(`${ver}/${arch}`);
+            }
+          } catch {
+            // skip unreadable arch directory
+          }
+        }
+
+        if (fs.existsSync(verDir) && fs.readdirSync(verDir).length === 0) {
+          fs.rmdirSync(verDir);
+        }
+      } catch {
+        // skip unreadable version directory
+      }
+    }
+  } catch {
+    return removed;
+  }
+
+  return removed;
+}
+
+export function pruneCache(
+  dataDir: string,
+  keepVersions = 2,
+  maxAgeDays = DEFAULT_CACHE_MAX_AGE_DAYS,
+  nowMs = Date.now()
+): string[] {
+  const expired = pruneExpiredCache(dataDir, maxAgeDays, nowMs);
+  const cacheRoot = path.join(dataDir, 'cache');
+  if (!fs.existsSync(cacheRoot)) return expired;
   try {
     const versions = fs
       .readdirSync(cacheRoot)
@@ -845,9 +930,9 @@ export function pruneCache(dataDir: string, keepVersions = 2): string[] {
       fs.rmSync(target, { recursive: true, force: true });
       removed.push(oldVer);
     }
-    return removed;
+    return [...expired, ...removed];
   } catch {
-    return [];
+    return expired;
   }
 }
 

@@ -25,6 +25,7 @@ export interface RelayState {
   globalProxy: string; // 'auto' | 'direct' | 'http://...'
   targetVersionOverride: string; // '' means auto-detect local AGY
   keepVersions: number;
+  cacheMaxAgeDays: number; // 0 disables age-based auto deletion
   hosts: Record<string, HostSettings>;
   recentLogs: LogEntry[];
 }
@@ -33,6 +34,7 @@ const DEFAULT_STATE: RelayState = {
   globalProxy: 'auto',
   targetVersionOverride: '',
   keepVersions: 2,
+  cacheMaxAgeDays: 7,
   hosts: {},
   recentLogs: [],
 };
@@ -70,6 +72,10 @@ export class StateStore {
           typeof parsed.keepVersions === 'number' && parsed.keepVersions >= 1
             ? Math.min(10, Math.floor(parsed.keepVersions))
             : 2,
+        cacheMaxAgeDays:
+          typeof parsed.cacheMaxAgeDays === 'number' && Number.isFinite(parsed.cacheMaxAgeDays)
+            ? Math.max(0, Math.min(90, Math.floor(parsed.cacheMaxAgeDays)))
+            : 7,
         hosts: parsed.hosts && typeof parsed.hosts === 'object' ? parsed.hosts : {},
         recentLogs: Array.isArray(parsed.recentLogs) ? parsed.recentLogs.slice(-80) : [],
       };
@@ -114,12 +120,17 @@ export class StateStore {
     );
   }
 
-  updateGlobal(patch: Partial<Pick<RelayState, 'globalProxy' | 'targetVersionOverride' | 'keepVersions'>>): RelayState {
+  updateGlobal(
+    patch: Partial<Pick<RelayState, 'globalProxy' | 'targetVersionOverride' | 'keepVersions' | 'cacheMaxAgeDays'>>
+  ): RelayState {
     if (patch.globalProxy !== undefined) this.state.globalProxy = patch.globalProxy.trim() || 'auto';
     if (patch.targetVersionOverride !== undefined)
       this.state.targetVersionOverride = patch.targetVersionOverride.trim();
     if (patch.keepVersions !== undefined) {
       this.state.keepVersions = Math.max(1, Math.min(10, Math.floor(patch.keepVersions)));
+    }
+    if (patch.cacheMaxAgeDays !== undefined && Number.isFinite(patch.cacheMaxAgeDays)) {
+      this.state.cacheMaxAgeDays = Math.max(0, Math.min(90, Math.floor(patch.cacheMaxAgeDays)));
     }
     this.persist();
     return this.getState();

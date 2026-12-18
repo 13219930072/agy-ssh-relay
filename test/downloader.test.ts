@@ -12,6 +12,7 @@ import {
   httpGetStream,
   listCache,
   pruneCache,
+  pruneExpiredCache,
 } from '../src/core/downloader.js';
 import { formatError } from '../src/core/errors.js';
 
@@ -375,5 +376,45 @@ describe('downloader resume and cache pruning', () => {
 
     expect(formatError(new Error(''))).toBe('Error');
     expect(formatError(null)).toBe('未知错误');
+  });
+
+  it('expires cached installers older than maxAgeDays while protecting recent and active .part downloads', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-expire-'));
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+    try {
+      const payload = makeFakeBinary(1024);
+      const oldDir = path.join(dataDir, 'cache', '2.39.0', 'x64');
+      const recentDir = path.join(dataDir, 'cache', '2.41.0', 'x64');
+      const activeDir = path.join(dataDir, 'cache', '2.41.1', 'arm64');
+      fs.mkdirSync(oldDir, { recursive: true });
+      fs.mkdirSync(recentDir, { recursive: true });
+      fs.mkdirSync(activeDir, { recursive: true });
+
+      fs.writeFileSync(path.join(oldDir, 'language_server'), payload);
+      fs.writeFileSync(
+        path.join(oldDir, 'meta.json'),
+        JSON.stringify({ downloadedAt: new Date(nowMs - 8 * 86_400_000).toISOString() })
+      );
+
+      fs.writeFileSync(path.join(recentDir, 'language_server'), payload);
+      fs.writeFileSync(
+        path.join(recentDir, 'meta.json'),
+        JSON.stringify({ downloadedAt: new Date(nowMs - 3 * 86_400_000).toISOString() })
+      );
+
+      const partPath = path.join(activeDir, 'language_server.part');
+      fs.writeFileSync(partPath, payload);
+      fs.utimesSync(partPath, new Date(nowMs - 5 * 60_000), new Date(nowMs - 5 * 60_000));
+
+      expect(pruneExpiredCache(dataDir, 0, nowMs)).toEqual([]);
+
+      const removed = pruneExpiredCache(dataDir, 7, nowMs);
+      expect(removed).toEqual(['2.39.0/x64']);
+      expect(fs.existsSync(path.join(dataDir, 'cache', '2.39.0'))).toBe(false);
+      expect(fs.existsSync(path.join(recentDir, 'language_server'))).toBe(true);
+      expect(fs.existsSync(partPath)).toBe(true);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

@@ -53,6 +53,7 @@ describe('MCP server startup safety', () => {
       expect(elapsed).toBeLessThan(2000);
       expect(openRes.structuredContent).toBeDefined();
       expect(Array.isArray(openRes.structuredContent.hosts)).toBe(true);
+      expect(openRes.structuredContent.state.cacheMaxAgeDays).toBe(7);
 
       const t1 = Date.now();
       const secondOpen = await rpc('tools/call', { name: 'open_panel', arguments: {} });

@@ -12,6 +12,7 @@ import {
   downloadServerBinary,
   listCache,
   pruneCache,
+  pruneExpiredCache,
 } from './core/downloader.js';
 import { formatError } from './core/errors.js';
 import { JobStore } from './core/jobStore.js';
@@ -269,6 +270,7 @@ export async function createRelayServer(dataDir: string) {
         proxyUrl: proxy.url,
         force,
         keepVersions: state.keepVersions,
+        maxAgeDays: state.cacheMaxAgeDays,
       });
       stateStore.addLog(
         'info',
@@ -314,6 +316,7 @@ export async function createRelayServer(dataDir: string) {
         forceDownload,
         forceUpload,
         keepVersions: state.keepVersions,
+        maxAgeDays: state.cacheMaxAgeDays,
         stateStore,
       });
       return jsonTextResult(
@@ -412,15 +415,18 @@ export async function createRelayServer(dataDir: string) {
       inputSchema: {
         action: z.enum(['list', 'prune', 'delete']),
         keepVersions: z.number().int().min(1).max(10).optional().describe('Number of recent versions to keep when pruning (default 2)'),
+        maxAgeDays: z.number().int().min(0).max(90).optional().describe('Delete cached installers older than N days (default 7, 0 disables)'),
         version: z.string().optional().describe('Version to delete when action=delete'),
         arch: z.enum(['x64', 'arm64']).optional().describe('Arch to delete when action=delete'),
       },
     },
-    async ({ action, keepVersions, version, arch }) => {
+    async ({ action, keepVersions, maxAgeDays, version, arch }) => {
       if (action === 'prune') {
-        const keep = keepVersions ?? stateStore.getState().keepVersions;
-        const removed = pruneCache(dataDir, keep);
-        return jsonTextResult(`已清理旧缓存，移除版本: [${removed.join(', ') || '无'}]。`, {
+        const curState = stateStore.getState();
+        const keep = keepVersions ?? curState.keepVersions;
+        const maxDays = maxAgeDays ?? curState.cacheMaxAgeDays;
+        const removed = pruneCache(dataDir, keep, maxDays);
+        return jsonTextResult(`已清理过期/旧缓存，移除: [${removed.join(', ') || '无'}]。`, {
           removed,
           cache: listCache(dataDir),
         });
@@ -481,6 +487,7 @@ export async function createRelayServer(dataDir: string) {
               proxyUrl: proxy.url,
               force: forceDownload,
               keepVersions: state.keepVersions,
+              maxAgeDays: state.cacheMaxAgeDays,
               signal,
               onProgress: (p) => {
                 jobStore.updateJob(id, {
@@ -515,6 +522,7 @@ export async function createRelayServer(dataDir: string) {
               forceDownload,
               forceUpload,
               keepVersions: state.keepVersions,
+              maxAgeDays: state.cacheMaxAgeDays,
               stateStore,
               signal,
               onProgress: (p) => {
@@ -593,6 +601,7 @@ export async function createRelayServer(dataDir: string) {
         globalProxy: z.string().optional(),
         targetVersionOverride: z.string().optional(),
         keepVersions: z.number().int().min(1).max(10).optional(),
+        cacheMaxAgeDays: z.number().int().min(0).max(90).optional(),
         host: z.string().optional(),
         hostSettings: z
           .object({
@@ -605,16 +614,23 @@ export async function createRelayServer(dataDir: string) {
       },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async ({ globalProxy, targetVersionOverride, keepVersions, host, hostSettings }) => {
+    async ({ globalProxy, targetVersionOverride, keepVersions, cacheMaxAgeDays, host, hostSettings }) => {
       if (
         globalProxy !== undefined ||
         targetVersionOverride !== undefined ||
-        keepVersions !== undefined
+        keepVersions !== undefined ||
+        cacheMaxAgeDays !== undefined
       ) {
         if (globalProxy !== undefined) {
           invalidateProxyCache();
         }
-        stateStore.updateGlobal({ globalProxy, targetVersionOverride, keepVersions });
+        stateStore.updateGlobal({ globalProxy, targetVersionOverride, keepVersions, cacheMaxAgeDays });
+        if (cacheMaxAgeDays !== undefined && cacheMaxAgeDays > 0) {
+          const removed = pruneExpiredCache(dataDir, cacheMaxAgeDays);
+          if (removed.length > 0) {
+            stateStore.addLog('info', `已自动清理超过 ${cacheMaxAgeDays} 天的本地缓存: [${removed.join(', ')}]`);
+          }
+        }
       }
       if (host && hostSettings) {
         stateStore.updateHost(host, hostSettings);
@@ -624,8 +640,22 @@ export async function createRelayServer(dataDir: string) {
     }
   );
 
-  // Pre-warm ASAR/proxy/HTML caches right after startup without blocking initialize.
+  const runAutoExpireSweep = () => {
+    try {
+      const days = stateStore.getState().cacheMaxAgeDays;
+      if (days <= 0) return;
+      const removed = pruneExpiredCache(dataDir, days);
+      if (removed.length > 0) {
+        stateStore.addLog('info', `自动清理超过 ${days} 天的本地缓存: [${removed.join(', ')}]`);
+      }
+    } catch {
+      // ignore sweep error
+    }
+  };
+
+  // Pre-warm ASAR/proxy/HTML caches and sweep expired installers without blocking initialize.
   setImmediate(() => {
+    runAutoExpireSweep();
     void buildPanelPayload().catch(() => {});
     try {
       loadPanelHtml();
@@ -634,7 +664,10 @@ export async function createRelayServer(dataDir: string) {
     }
   });
 
-  return { server, tunnelManager, jobStore };
+  const expireTimer = setInterval(runAutoExpireSweep, 6 * 60 * 60 * 1000);
+  expireTimer.unref();
+
+  return { server, tunnelManager, jobStore, dispose: () => clearInterval(expireTimer) };
 }
 
 async function main() {
@@ -646,13 +679,14 @@ async function main() {
   });
 
   const dataDir = parseDataDirArg();
-  const { server, tunnelManager, jobStore } = await createRelayServer(dataDir);
+  const { server, tunnelManager, jobStore, dispose } = await createRelayServer(dataDir);
   const transport = new StdioServerTransport();
 
   let shuttingDown = false;
   const shutdown = async (exitAfter: boolean) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    dispose();
     try {
       jobStore.cancelAll();
       await tunnelManager.stopAllTunnels();

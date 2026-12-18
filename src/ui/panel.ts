@@ -52,6 +52,7 @@ interface CacheItem {
   arch: 'x64' | 'arm64';
   size: number;
   sha256: string;
+  downloadedAt?: string;
 }
 
 interface JobSnapshot {
@@ -76,6 +77,7 @@ interface PanelState {
     globalProxy: string;
     targetVersionOverride: string;
     keepVersions: number;
+    cacheMaxAgeDays?: number;
     recentLogs: Array<{ time: string; level: string; host?: string; message: string }>;
   };
   hosts: HostItem[];
@@ -533,11 +535,15 @@ function render() {
   if (!panelState) return;
   const verInput = document.getElementById('verInput') as HTMLInputElement;
   const proxyInput = document.getElementById('proxyInput') as HTMLInputElement;
+  const cacheDaysInput = document.getElementById('cacheDaysInput') as HTMLInputElement | null;
   if (document.activeElement !== verInput) {
     verInput.value = panelState.state.targetVersionOverride || panelState.localAgy.version || '';
   }
   if (document.activeElement !== proxyInput) {
     proxyInput.value = panelState.state.globalProxy || 'auto';
+  }
+  if (cacheDaysInput && document.activeElement !== cacheDaysInput) {
+    cacheDaysInput.value = String(panelState.state.cacheMaxAgeDays ?? 7);
   }
 
   const totalCacheBytes = panelState.cache.reduce((s, c) => s + c.size, 0);
@@ -555,13 +561,25 @@ function render() {
   renderHostList();
   patchDownloadJobProgress(activeJobs.get('__download__'));
 
+  const maxAgeDays = panelState.state.cacheMaxAgeDays ?? 7;
+  const formatCacheAge = (downloadedAt?: string): string => {
+    if (!downloadedAt) return '';
+    const ts = Date.parse(downloadedAt);
+    if (!Number.isFinite(ts)) return '';
+    const ageDays = Math.max(0, (Date.now() - ts) / 86_400_000);
+    const ageLabel = ageDays < 1 ? '今天' : `${Math.floor(ageDays)} 天前`;
+    if (maxAgeDays <= 0) return ` · ${ageLabel}`;
+    const remain = maxAgeDays - ageDays;
+    return remain <= 0 ? ` · ${ageLabel} · 即将自动清理` : ` · ${ageLabel} · 约 ${Math.ceil(remain)} 天后自动删除`;
+  };
+
   const cacheHtml =
     panelState.cache.length === 0
       ? `<div class="host-meta">暂无本地缓存；点击右上“预下载”或直接部署主机时会自动下载缓存。</div>`
       : panelState.cache
           .map(
             (c) => `<div class="cache-item">
-          <div><b>${esc(c.version)}</b> · ${esc(c.arch)} · ${fmtBytes(c.size)} · <code>${esc(c.sha256.slice(0, 12))}</code></div>
+          <div><b>${esc(c.version)}</b> · ${esc(c.arch)} · ${fmtBytes(c.size)} · <code>${esc(c.sha256.slice(0, 12))}</code><span class="host-meta">${esc(formatCacheAge(c.downloadedAt))}</span></div>
           <button class="btn btn-secondary btn-sm" data-del-cache="${esc(c.version)}|${esc(c.arch)}">删除</button>
         </div>`
           )
@@ -829,6 +847,26 @@ function wireToolbar() {
   });
   document.getElementById('predownloadX64Btn')!.addEventListener('click', () => void startPreDownload('x64'));
   document.getElementById('predownloadArm64Btn')!.addEventListener('click', () => void startPreDownload('arm64'));
+  document.getElementById('cacheDaysInput')?.addEventListener('change', async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const raw = Number(input.value);
+    const cacheMaxAgeDays = Number.isFinite(raw) ? Math.max(0, Math.min(90, Math.floor(raw))) : 7;
+    input.value = String(cacheMaxAgeDays);
+    try {
+      const data = await callTool('app_save_settings', { cacheMaxAgeDays });
+      if (data) {
+        panelState = data as unknown as PanelState;
+        syncJobsFromPanelState();
+        render();
+        showNotice(
+          'info',
+          cacheMaxAgeDays > 0 ? `已设置本地缓存超过 ${cacheMaxAgeDays} 天自动删除` : '已关闭按天自动清理本地缓存'
+        );
+      }
+    } catch (e) {
+      showNotice('error', e instanceof Error ? e.message : String(e));
+    }
+  });
   document.getElementById('pruneCacheBtn')!.addEventListener('click', async () => {
     try {
       await callTool('cache_manage', { action: 'prune' });

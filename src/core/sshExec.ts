@@ -19,6 +19,8 @@ export interface HostInspection {
   longBit: string;
   glibc: string;
   gzipAvailable: boolean;
+  zstdAvailable?: boolean;
+  python3Available?: boolean;
   sha256Available: boolean;
   diskAvailKb: number | null;
   homeDir: string;
@@ -156,6 +158,8 @@ esac
 LONG_BIT=$(getconf LONG_BIT 2>/dev/null || echo "")
 GLIBC=$(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 | head -n 1 || echo "")
 GZIP_OK=0; command -v gzip >/dev/null 2>&1 && GZIP_OK=1
+ZSTD_OK=0; command -v zstd >/dev/null 2>&1 && ZSTD_OK=1
+PY3_OK=0; command -v python3 >/dev/null 2>&1 && PY3_OK=1
 SHA_OK=0; command -v sha256sum >/dev/null 2>&1 && SHA_OK=1
 DISK_KB=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')
 ROOT="$HOME/.antigravity-hub-server"
@@ -213,6 +217,8 @@ echo "ARCH=$ARCH"
 echo "LONG_BIT=$LONG_BIT"
 echo "GLIBC=$GLIBC"
 echo "GZIP_OK=$GZIP_OK"
+echo "ZSTD_OK=$ZSTD_OK"
+echo "PY3_OK=$PY3_OK"
 echo "SHA_OK=$SHA_OK"
 echo "DISK_KB=$DISK_KB"
 echo "HOME_DIR=$HOME"
@@ -295,6 +301,8 @@ echo "TARGET_SZ=$TARGET_SZ"
       longBit: kv.get('LONG_BIT') ?? '',
       glibc: kv.get('GLIBC') ?? '',
       gzipAvailable: kv.get('GZIP_OK') === '1',
+      zstdAvailable: kv.get('ZSTD_OK') === '1',
+      python3Available: kv.get('PY3_OK') === '1',
       sha256Available: kv.get('SHA_OK') === '1',
       diskAvailKb: Number.isFinite(diskNum) ? diskNum : null,
       homeDir: kv.get('HOME_DIR') ?? '',
@@ -320,6 +328,8 @@ echo "TARGET_SZ=$TARGET_SZ"
       longBit: '',
       glibc: '',
       gzipAvailable: false,
+      zstdAvailable: false,
+      python3Available: false,
       sha256Available: false,
       diskAvailKb: null,
       homeDir: '',
